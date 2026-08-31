@@ -28,15 +28,37 @@
 
 namespace Core::AirPods {
 
+void MergeAacpSessionState(State &state, const Aacp::SessionState &sessionState, uint64_t deviceGeneration)
+{
+    state.aacpDeviceGeneration = deviceGeneration;
+    state.aacpCapabilities = Aap::GetDeviceCapabilities(state.model);
+    state.aacpConnected = sessionState.connected && sessionState.handshakeComplete;
+
+    if (!sessionState.connected) {
+        state.listeningMode.reset();
+        state.conversationalAwareness.reset();
+        return;
+    }
+
+    if (sessionState.listeningMode.has_value()) {
+        state.listeningMode = sessionState.listeningMode;
+    }
+    if (sessionState.conversationalAwareness.has_value()) {
+        state.conversationalAwareness = sessionState.conversationalAwareness;
+    }
+}
+
 Manager::Manager(QObject *parent) : QObject{parent}
 {
     _stateMgr.SetOnDiscardState([this] {
         QMetaObject::invokeMethod(this, [this] { emit Disconnected(); }, Qt::QueuedConnection);
     });
 
-    _aacpSession.SetOnStateChanged([this](const Aacp::SessionState &sessionState) {
+    _aacpSession.SetOnStateChanged([this](const Aacp::SessionState &sessionState, uint64_t generation) {
         QMetaObject::invokeMethod(
-            this, [this, sessionState] { OnAacpStateChanged(sessionState); }, Qt::QueuedConnection);
+            this,
+            [this, sessionState, generation] { OnAacpStateChanged(sessionState, generation); },
+            Qt::QueuedConnection);
     });
 
     _adWatcher.CbReceived() += [this](auto &&...args) {
@@ -188,13 +210,7 @@ void Manager::OnStateChanged(Details::StateManager::UpdateEvent updateEvent)
         _deviceName.isEmpty() ? Helper::ToString(newState.model) : _deviceName.remove(" - Find My");
 
     const auto aacpState = _aacpSession.GetState();
-    newState.aacpConnected = aacpState.connected && aacpState.handshakeComplete;
-    if (aacpState.listeningMode.has_value()) {
-        newState.listeningMode = aacpState.listeningMode;
-    }
-    if (aacpState.conversationalAwareness.has_value()) {
-        newState.conversationalAwareness = aacpState.conversationalAwareness;
-    }
+    MergeAacpSessionState(newState, aacpState, _activeAacpGeneration);
 
     emit StateUpdated(newState);
 
@@ -309,9 +325,14 @@ bool Manager::SetConversationalAwareness(bool enabled)
     return _aacpSession.SetConversationalAwareness(enabled);
 }
 
-void Manager::OnAacpStateChanged(const Aacp::SessionState &sessionState)
+void Manager::OnAacpStateChanged(const Aacp::SessionState &sessionState, uint64_t generation)
 {
     std::lock_guard<std::mutex> lock{_mutex};
+
+    if (generation != _activeAacpGeneration) {
+        LOG(Info, "Ignore stale AACP callback for generation {}", generation);
+        return;
+    }
 
     auto currentState = _stateMgr.GetCurrentState();
     if (!currentState.has_value()) {
@@ -321,13 +342,7 @@ void Manager::OnAacpStateChanged(const Aacp::SessionState &sessionState)
     Details::StateManager::UpdateEvent updateEvent;
     updateEvent.oldState = currentState;
     updateEvent.newState = currentState.value();
-    updateEvent.newState.aacpConnected = sessionState.connected && sessionState.handshakeComplete;
-    if (sessionState.listeningMode.has_value()) {
-        updateEvent.newState.listeningMode = sessionState.listeningMode;
-    }
-    if (sessionState.conversationalAwareness.has_value()) {
-        updateEvent.newState.conversationalAwareness = sessionState.conversationalAwareness;
-    }
+    MergeAacpSessionState(updateEvent.newState, sessionState, generation);
 
     OnStateChanged(std::move(updateEvent));
 }
@@ -338,12 +353,15 @@ void Manager::StartAacpSession()
         return;
     }
 
+    StopAacpSession();
+
     if (!_aacpSession.IsAvailable()) {
         LOG(Info, "AACP transport unavailable; continuing with BLE-only mode.");
         return;
     }
 
     if (_aacpSession.Connect(_boundDevice->GetAddress())) {
+        _activeAacpGeneration = _aacpSession.GetState().deviceGeneration;
         LOG(Info, "AACP session started.");
     }
 }
@@ -351,6 +369,7 @@ void Manager::StartAacpSession()
 void Manager::StopAacpSession()
 {
     _aacpSession.Disconnect();
+    _activeAacpGeneration = 0;
 }
 
 std::vector<Bluetooth::Device> GetDevices()

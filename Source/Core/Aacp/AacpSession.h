@@ -6,6 +6,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -21,18 +22,31 @@
 
 namespace Core::Aacp {
 
+enum class SessionFailureReason {
+    None,
+    ConnectFailed,
+    HandshakeSendFailed,
+    HandshakeTimeout,
+    HandshakeOutOfOrder,
+    TransportError,
+};
+
 struct SessionState {
     bool connected{false};
     bool handshakeComplete{false};
+    SessionFailureReason failureReason{SessionFailureReason::None};
     std::optional<Aap::ListeningMode> listeningMode;
     std::optional<bool> conversationalAwareness;
+    uint64_t deviceGeneration{0};
 };
 
 class Session
 {
 public:
-    using StateCallback = std::function<void(const SessionState &)>;
-    using BatteryCallback = std::function<void(const Aap::ParsedNotification &)>;
+    using StateCallback = std::function<void(const SessionState &, uint64_t generation)>;
+
+    static constexpr std::chrono::milliseconds kHandshakeDeadline{15000};
+    static constexpr int kHandshakeMaxRetries = 3;
 
     explicit Session(std::unique_ptr<Transport> transport = CreatePlatformTransport());
     ~Session();
@@ -45,24 +59,36 @@ public:
     bool SetConversationalAwareness(bool enabled);
 
     SessionState GetState() const;
+    uint64_t GetDeviceGeneration() const;
     void SetOnStateChanged(StateCallback callback);
 
-    void PumpOnce();
+    void SetHandshakeDeadlineForTesting(std::chrono::milliseconds deadline);
+
     void ReceiveLoop(std::stop_token stopToken);
 
 private:
+    enum class HandshakeStep { None, AwaitingFeaturesAck, Complete };
+
     std::unique_ptr<Transport> _transport;
     mutable std::mutex _mutex;
     SessionState _state;
     StateCallback _onStateChanged;
     std::jthread _receiveThread;
     std::atomic<bool> _running{false};
-    enum class HandshakeStep { None, AwaitingFeaturesAck, Complete } _handshakeStep{HandshakeStep::None};
+    std::atomic<uint64_t> _deviceGeneration{0};
+    HandshakeStep _handshakeStep{HandshakeStep::None};
+    int _handshakeRetries{0};
+    std::chrono::steady_clock::time_point _handshakeDeadline{};
+    std::chrono::milliseconds _handshakeDeadlineDuration{kHandshakeDeadline};
+    uint64_t _connectedAddress{0};
 
+    void NotifyStateUnlocked(const SessionState &state);
     void UpdateState(const SessionState &state);
     void HandleNotification(const Aap::ParsedNotification &notification);
-    void SendHandshake();
-    bool WritePacket(const std::vector<uint8_t> &packet);
+    bool SendHandshake();
+    bool WritePacket(const std::vector<uint8_t> &packet, bool allowBeforeHandshakeComplete = false);
+    void FailSession(SessionFailureReason reason);
+    bool IsHandshakeExpired() const;
 };
 
 } // namespace Core::Aacp

@@ -49,7 +49,7 @@ bool WinTransport::Send(std::span<const uint8_t> data)
 #endif
 }
 
-bool WinTransport::Receive(std::vector<uint8_t> &buffer, uint32_t timeoutMs)
+ReceiveResult WinTransport::Receive(std::vector<uint8_t> &buffer, uint32_t timeoutMs)
 {
 #ifdef APD_OS_WIN
     if (buffer.size() < Aap::kMaxPacketSize) {
@@ -57,16 +57,32 @@ bool WinTransport::Receive(std::vector<uint8_t> &buffer, uint32_t timeoutMs)
     }
 
     std::size_t length = buffer.size();
-    if (!ApdAacp_Receive(buffer.data(), &length, timeoutMs)) {
-        return false;
+    const int result = ApdAacp_Receive(buffer.data(), &length, timeoutMs);
+    switch (result) {
+    case 0:
+        return ReceiveResult::Timeout;
+    case -2:
+        return ReceiveResult::RemoteDisconnect;
+    case -3:
+        return ReceiveResult::Cancelled;
+    default:
+        if (result < 0) {
+            return ReceiveResult::Error;
+        }
+        buffer.resize(static_cast<std::size_t>(result));
+        return ReceiveResult::Ok;
     }
-
-    buffer.resize(length);
-    return !buffer.empty();
 #else
     (void)buffer;
     (void)timeoutMs;
-    return false;
+    return ReceiveResult::Error;
+#endif
+}
+
+void WinTransport::CancelReceive()
+{
+#ifdef APD_OS_WIN
+    ApdAacp_CancelReceive();
 #endif
 }
 
@@ -89,10 +105,11 @@ std::unique_ptr<Transport> CreatePlatformTransport()
         {
             return false;
         }
-        bool Receive(std::vector<uint8_t> &, uint32_t) override
+        ReceiveResult Receive(std::vector<uint8_t> &, uint32_t) override
         {
-            return false;
+            return ReceiveResult::Error;
         }
+        void CancelReceive() override {}
     };
     return std::make_unique<NullTransport>();
 #endif
