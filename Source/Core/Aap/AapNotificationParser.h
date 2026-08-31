@@ -11,9 +11,9 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
-#include "../AirPods.h"
 #include "ListeningMode.h"
 
 namespace Core::Aap {
@@ -22,6 +22,7 @@ enum class NotificationKind {
     HandshakeAck,
     FeaturesAck,
     BatteryStatus,
+    EarDetection,
     ListeningModeChanged,
     ConversationalAwarenessChanged,
     Metadata,

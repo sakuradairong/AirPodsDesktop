@@ -94,6 +94,12 @@ std::optional<ParsedNotification> NotificationParser::Parse(std::span<const uint
         return battery;
     }
 
+    if (Packets::StartsWith(data, Packets::Parse::kEarDetection) && data.size() == 8) {
+        ParsedNotification notification;
+        notification.kind = NotificationKind::EarDetection;
+        return notification;
+    }
+
     if (auto metadata = ParseMetadata(data)) {
         return metadata;
     }

@@ -9,8 +9,43 @@
 #include "AapPackets.h"
 
 #include <algorithm>
+#include <string_view>
 
 namespace Core::Aap::Packets {
+
+namespace {
+
+std::size_t Utf8PrefixLength(std::string_view name, std::size_t maxBytes)
+{
+    std::size_t length = 0;
+    while (length < name.size() && length < maxBytes) {
+        const unsigned char byte = static_cast<unsigned char>(name[length]);
+        std::size_t charLength = 1;
+        if ((byte & 0x80) == 0) {
+            charLength = 1;
+        }
+        else if ((byte & 0xE0) == 0xC0) {
+            charLength = 2;
+        }
+        else if ((byte & 0xF0) == 0xE0) {
+            charLength = 3;
+        }
+        else if ((byte & 0xF8) == 0xF0) {
+            charLength = 4;
+        }
+        else {
+            break;
+        }
+
+        if (length + charLength > maxBytes) {
+            break;
+        }
+        length += charLength;
+    }
+    return length;
+}
+
+} // namespace
 
 bool StartsWith(std::span<const uint8_t> data, std::span<const uint8_t> prefix)
 {
@@ -32,12 +67,18 @@ std::vector<uint8_t> CreateControlCommand(
     return packet;
 }
 
-std::optional<uint8_t> ParseControlCommandActiveByte(std::span<const uint8_t> data)
+std::optional<uint8_t> ParseControlCommandValueByte(
+    std::span<const uint8_t> data, uint8_t expectedIdentifier)
 {
     if (!StartsWith(data, kControlCommandHeader) || data.size() < kControlCommandHeader.size() + 2) {
         return std::nullopt;
     }
-    return data[kControlCommandHeader.size()];
+
+    if (data[kControlCommandHeader.size()] != expectedIdentifier) {
+        return std::nullopt;
+    }
+
+    return data[kControlCommandHeader.size() + 1];
 }
 
 namespace NoiseControl {
@@ -45,12 +86,12 @@ namespace NoiseControl {
 std::vector<uint8_t> ForMode(ListeningMode mode)
 {
     const uint8_t value = static_cast<uint8_t>(mode) + 1;
-    return CreateControlCommand(0x0D, value);
+    return CreateControlCommand(ControlIdentifier::kListeningMode, value);
 }
 
 std::optional<ListeningMode> ParseMode(std::span<const uint8_t> data)
 {
-    const auto active = ParseControlCommandActiveByte(data);
+    const auto active = ParseControlCommandValueByte(data, ControlIdentifier::kListeningMode);
     if (!active.has_value()) {
         return std::nullopt;
     }
@@ -70,17 +111,18 @@ namespace ConversationalAwareness {
 
 std::vector<uint8_t> Enabled()
 {
-    return CreateControlCommand(0x28, 0x01);
+    return CreateControlCommand(ControlIdentifier::kConversationalAwareness, 0x01);
 }
 
 std::vector<uint8_t> Disabled()
 {
-    return CreateControlCommand(0x28, 0x02);
+    return CreateControlCommand(ControlIdentifier::kConversationalAwareness, 0x02);
 }
 
 std::optional<bool> ParseState(std::span<const uint8_t> data)
 {
-    const auto active = ParseControlCommandActiveByte(data);
+    const auto active =
+        ParseControlCommandValueByte(data, ControlIdentifier::kConversationalAwareness);
     if (!active.has_value()) {
         return std::nullopt;
     }
@@ -102,7 +144,7 @@ namespace Rename {
 std::vector<uint8_t> ForName(const std::string &name)
 {
     std::vector<uint8_t> packet = {0x04, 0x00, 0x04, 0x00, 0x1A, 0x00, 0x01};
-    const auto size = static_cast<uint8_t>(std::min<std::size_t>(name.size(), 32));
+    const auto size = static_cast<uint8_t>(Utf8PrefixLength(name, 32));
     packet.push_back(size);
     packet.push_back(0x00);
     packet.insert(packet.end(), name.begin(), name.begin() + size);

@@ -29,7 +29,8 @@
 
 #include <QObject>
 
-#include "../Aap/ListeningMode.h"
+#include "Aap/ListeningMode.h"
+#include "Aap/AapCapabilities.h"
 #include "Bluetooth.h"
 #include "Aacp/AacpSession.h"
 #include "AppleCP.h"
@@ -78,9 +79,14 @@ struct State {
     std::optional<Aap::ListeningMode> listeningMode;
     std::optional<bool> conversationalAwareness;
     bool aacpConnected{false};
+    Aap::DeviceCapabilities aacpCapabilities;
+    uint64_t aacpDeviceGeneration{0};
 
     bool operator==(const State &rhs) const = default;
 };
+
+void MergeAacpSessionState(
+    State &state, const Aacp::SessionState &sessionState, uint64_t deviceGeneration);
 
 //
 // Classes
@@ -191,6 +197,7 @@ private:
     bool _automaticEarDetection{false};
     bool _aacpEnabled{true};
     uint64_t _requestedDeviceAddress{0};
+    uint64_t _activeAacpGeneration{0};
     std::jthread _deviceLookupThread;
     Aacp::Session _aacpSession;
 
@@ -206,7 +213,7 @@ private:
     bool OnAdvertisementReceived(const Bluetooth::AdvertisementWatcher::ReceivedData &data);
     void OnAdvWatcherStateChanged(
         Bluetooth::AdvertisementWatcher::State state, const std::optional<std::string> &optError);
-    void OnAacpStateChanged(const Aacp::SessionState &sessionState);
+    void OnAacpStateChanged(const Aacp::SessionState &sessionState, uint64_t generation);
     void StartAacpSession();
     void StopAacpSession();
 

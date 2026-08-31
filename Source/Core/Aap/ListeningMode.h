@@ -17,6 +17,7 @@
 
 #include <QObject>
 
+#include "../Base.h"
 #include "../../Helper.h"
 
 namespace Core::Aap {
