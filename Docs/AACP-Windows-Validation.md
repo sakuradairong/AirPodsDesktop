@@ -1,48 +1,47 @@
 # AACP Windows Validation Record
 
 **Branch:** `cursor/librepods-aacp-integration-a590`
-**Base commit:** `fa49198f3d8cf6e2a4fd71492e8da9adbbfa6756`
+**Base commit:** `594e2e1084f5e3e1ac827c0e34bf694a44e6bdad`
 **Date:** 2026-08-31
-**Environment:** Windows 11, Visual Studio 2022 (Build Tools), CMake 4.2.3, Qt 5.15.2 (msvc2019), vcpkg (bootstrapped under `Build/vcpkg`)
+**Environment:** Windows 11, Visual Studio 2022 Build Tools, CMake 4.2.3, Qt 5.15.2 (msvc2019), vcpkg (bootstrapped under `Build/vcpkg`)
 
 ## Summary
 
-Regression fixes for session deadlock/state machine, bridge OVERLAPPED lifecycle, deterministic tests, capability matrix, IOCTL status ABI, and bridge-level tests. Win32 `RelWithDebInfo` build and `ctest` were executed locally. Driver install, TESTSIGNING, and real-device validation were **not** performed.
+Third-round regression fixes: Session connect-failure semantics, FakeTransport connection generation, pure-function generation merge tests, bridge receive mutex split with injectable I/O adapter, ABI v2 `GET_STATUS`, zh_CN/zh_TW translations. Win32 application build and CTest executed. KMDF driver build **failed** because WDK platform toolset is not installed on this machine.
 
-## P0 Regression Fixes
+## What Changed (Round 3)
 
 ### Session (P0-1)
-- `HandleNotification` splits plan / transport / notify; no `FailSession`, callback, or transport I/O under `_mutex`.
-- Connect failure callbacks fire outside the lock.
-- Handshake retry resends `HANDSHAKE` or `SET_SPECIFIC_FEATURES` based on current step.
-- Handshake send failure closes transport; bounded failure/backoff (not auto-reconnect).
-- Receive poll interval reduced to 100 ms; expiry checked after receive timeout.
+- Transport connect result is independent of callback presence.
+- `ShutdownActiveSession()` separates teardown from `Disconnect()` notification semantics.
+- `ConnectFailed` writes full `_state` under lock; callback fires outside lock; no handshake sent.
+- Operation generation prevents stale transport connect results from committing.
 
-### Bridge (P0-2)
-- Sync control handle + async receive handle; bridge-owned receive buffer.
-- `CancelIoEx` + drain before disconnect/close; no caller `vector::data()` as pending IOCTL buffer.
-- Test hooks: `ApdAacp_SetInterfacePathsForTesting`, `ApdAacp_SetLoopbackReceiveDelayForTesting`.
-- `Tests/AacpBridgeTests.cpp` covers loopback immediate completion, delayed completion after timeout, cancel, disconnect, remote disconnect.
+### FakeTransport (P0-2)
+- Per-connection generation tags queued responses; stale responses discarded.
+- `Disconnect` clears response queue; `SimulateRemoteDisconnect` wakes pending `Receive`.
+- Diagnostic APIs: `ConnectionGeneration()`, `IsConnected()`, `SentPacketSnapshot()`.
 
-### Tests (P0-3)
-- `FakeAacpTransport::autoRespond` default `false`; each test sets explicitly.
-- Fixed stale `_cancelRequested` after `Disconnect()` preventing receive thread from processing queued ACKs.
-- Stale-generation test: two connects on one session, deliver old generation to `Manager`.
-- Battery packet sizes: 12/17/22-byte cases; control packets require exact 11-byte length.
-- `DriverMissingMeansUnavailable` uses injected interface discovery (no host driver dependency).
+### Generation merge (P0-3)
+- `DecideAacpStateMerge()` pure function in `AirPodsAacpMerge.*`; Manager test hooks removed.
+- `AacpStateMergeTests` covers stale/active generation with real `State` input.
 
-## P1 Items
+### Bridge (P0-4 / P0-5)
+- Separate `stateMutex` and `receive.mutex`; `WaitForSingleObject` runs without holding state mutex.
+- Injectable `ApdAacpBridge::Io::Port` (`apd_aacp_bridge_io.*`).
+- Loopback cancel/disconnect semantics; `ApdAacp_ClearInterfacePathsForTesting` / `ApdAacp_ResetBridgeTestStateForTesting`.
+- `AacpBridgeTests` (loopback) and `AacpBridgeIoTests` (scripted I/O adapter, not real DeviceIoControl hardware).
 
-- Capability matrix: Pro 1 (noise only), Pro 2/USB-C/Pro 3 (full), 4 ANC (no one-bud ANC), Max (no adaptive/CA/one-bud ANC); unknown models fail closed.
-- `lupdate` refreshed `.ts` files with Listening Mode / Off / Noise Cancellation / Transparency / Adaptive / Conversational Awareness strings.
-- `IOCTL_APD_AACP_GET_STATUS` implemented in KMDF `Queue.c` with bridge validation.
-- `Aap::AacpCapabilities` renamed to avoid Windows `DeviceCapabilities` macro collision.
+### ABI / i18n (P1)
+- `APD_AACP_ABI_VERSION` bumped to 2; removed unused `Capabilities` / `LastError` from `APD_AACP_STATUS`.
+- `SessionGeneration` rollover documented in `apd_aacp_public.h`.
+- zh_CN and zh_TW translations completed for listening-mode strings; other locales remain `unfinished`.
 
-## Validation Commands and Exit Codes
+## Win32 Application Build
 
 ```powershell
 git diff --check
-# exit code: 0
+# exit code: 0 (CRLF warnings only on .ts files)
 
 cmake -S . -B Build/Release `
   -G "Visual Studio 17 2022" `
@@ -61,53 +60,57 @@ ctest --test-dir Build/Release -C RelWithDebInfo --output-on-failure --timeout 3
 # exit code: 0
 ```
 
-### ctest output (2026-08-31)
+### CTest output (2026-08-31)
 
 ```
 Test project C:/Users/chena/airpodsdesktop/Build/Release
-    Start 1: AirPodsDomainTests
-1/4 Test #1: AirPodsDomainTests ...............   Passed    0.05 sec
-    Start 2: AapDomainTests
-2/4 Test #2: AapDomainTests ...................   Passed    0.03 sec
-    Start 3: AacpSessionTests
-3/4 Test #3: AacpSessionTests .................   Passed    5.10 sec
-    Start 4: AacpBridgeTests
-4/4 Test #4: AacpBridgeTests ..................   Passed    0.02 sec
+    Start 1: AirPodsDomainTests ...............   Passed    0.04 sec
+    Start 2: AapDomainTests ...................   Passed    0.03 sec
+    Start 3: AacpStateMergeTests ..............   Passed    0.04 sec
+    Start 4: AacpSessionTests .................   Passed    5.12 sec
+    Start 5: AacpBridgeTests ..................   Passed    0.02 sec
+    Start 6: AacpBridgeIoTests ................   Passed    0.24 sec
 
-100% tests passed, 0 tests failed out of 4
-Total Test time (real) = 5.30 sec
+100% tests passed, 0 tests failed out of 6
+Total Test time (real) = 5.50 sec
 ```
 
-### AacpSessionTests stability (20 consecutive runs)
+### Stability
+
+| Suite | Runs | Failures |
+|-------|------|----------|
+| `AacpSessionTests` | 20 | 0 |
+| `AacpBridgeTests` | 50 | 0 |
+
+## KMDF Driver Build
 
 ```powershell
-for ($i=1; $i -le 20; $i++) { AacpSessionTests.exe; if ($LASTEXITCODE -ne 0) { exit 1 } }
-# exit code: 0 (0 failures in 20 runs)
+pwsh -File Driver/kmdf/build-driver.ps1
+# exit code: 1
 ```
 
-## Driver Build and Static Checks
+```
+error MSB8020: 无法找到 WindowsKernelModeDriver10.0 的生成工具
+(平台工具集 ="WindowsKernelModeDriver10.0")
+```
 
-| Item | Result |
+**未执行：** InfVerif, Inf2Cat, SignTool verify, Code Analysis for Drivers — blocked because the driver package did not build (WDK platform toolset missing on this machine).
+
+## Not Performed (Safety / Environment)
+
+| Item | Status |
 |------|--------|
-| `Driver/kmdf/build-driver.ps1` | **Not executed** (no TESTSIGNING / driver install per safety gate) |
-| InfVerif / Inf2Cat / SignTool verify | **Not executed** |
-| Code Analysis / SDV | **Not executed** |
-
-## Real Device Validation
-
-**未执行，需真机验证**
-
-The following were **not** performed:
-
-- PDO/interface appearance after pairing
-- PSM `0x1001` open and handshake/feature negotiation
-- Off/ANC/Transparency/Adaptive and CA on supported models
-- Battery / ear-detection notifications via AACP
-- Connect/disconnect stress, sleep/resume, dual-device selection
+| TESTSIGNING | 未执行 |
+| Certificate import | 未执行 |
+| Driver install/uninstall | 未执行 |
+| Driver Verifier | 未执行 |
+| Real AirPods control packets | 未执行，需真机验证 |
+| Application language-switch smoke test (GUI) | 未执行 |
+| `clang-format` on touched files | 未执行 — `clang-format` not found in PATH |
 
 ## Remaining Risks
 
-1. **REQUEST_NOTIFICATIONS 11 vs 10 bytes** — needs AirPods A/B on Windows.需真机验证
-2. **KMDF lifecycle hardening** — frame queue, PnP races, signing scripts, CI.
-3. **AACP battery mapping** — `ParsedNotification::batteries` not merged into `AirPods::State`.
-4. **Command failure UI rollback** — tray/main window do not revert controls on failed `SetListeningMode` / `SetConversationalAwareness`.
+1. KMDF build requires WDK installation before InfVerif/Inf2Cat/SDV can run in CI or locally.
+2. `AacpBridgeIoTests` exercise a scripted I/O adapter; they do not replace signed-driver or hardware validation.
+3. Other locales besides zh_CN/zh_TW still have `unfinished` listening-mode strings.
+4. AACP battery merge into `AirPods::State` remains incomplete.

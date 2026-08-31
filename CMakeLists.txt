@@ -307,6 +307,7 @@ set(
     "Source/Core/Debug.cpp"
     "Source/Core/Update.cpp"
     "Source/Core/AirPods.cpp"
+    "Source/Core/AirPodsAacpMerge.cpp"
     "Source/Core/Settings.cpp"
     "Source/Core/SettingsRepository.cpp"
     "Source/Core/LowAudioLatency.cpp"
@@ -345,12 +346,16 @@ if (WIN32)
     )
     add_library(apd_aacp_bridge SHARED
         "Driver/bridge/apd_aacp_bridge.cpp"
+        "Driver/bridge/apd_aacp_bridge_io.cpp"
     )
     target_include_directories(apd_aacp_bridge PUBLIC "${CMAKE_SOURCE_DIR}/Driver/bridge")
     target_include_directories(apd_aacp_bridge PRIVATE "${CMAKE_SOURCE_DIR}/Driver/shared")
     target_compile_definitions(apd_aacp_bridge PRIVATE APD_AACP_BRIDGE_EXPORTS)
     target_link_libraries(apd_aacp_bridge PRIVATE setupapi cfgmgr32)
     set_target_properties(apd_aacp_bridge PROPERTIES OUTPUT_NAME "apd_aacp_bridge")
+    if (APD_BUILD_TESTS)
+        target_compile_definitions(apd_aacp_bridge PRIVATE APD_AACP_BRIDGE_TEST_HOOKS)
+    endif()
     list(APPEND APD_APP_CODE_FILES
         "Source/Resource/Application.manifest"
         "Source/Resource/Resource.rc"
@@ -651,7 +656,6 @@ target_link_libraries(
 #
 
 if (APD_BUILD_TESTS)
-    target_compile_definitions(apd_core PUBLIC APD_BUILD_TESTS)
     include(CTest)
     add_subdirectory(Tests)
 endif()

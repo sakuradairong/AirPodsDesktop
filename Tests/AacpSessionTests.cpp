@@ -8,15 +8,15 @@
 #include <vector>
 
 #include <QtTest>
-#include <QSignalSpy>
 
 #ifdef APD_OS_WIN
 #    include "../Driver/bridge/apd_aacp_bridge.h"
+#    include "../Driver/bridge/apd_aacp_bridge_test_support.h"
 #endif
 
 #include "FakeAacpTransport.h"
 #include "Source/Core/Aacp/AacpSession.h"
-#include "Source/Core/AirPods.h"
+#include "Source/Core/Aap/AapPackets.h"
 
 class AacpSessionTests : public QObject
 {
@@ -27,11 +27,30 @@ private Q_SLOTS:
     void RejectsOutOfOrderFeaturesAck();
     void RejectsControlBeforeHandshakeComplete();
     void DisconnectReturnsWhileReceivePending();
-    void ManagerIgnoresStaleGenerationCallbacks();
     void HandshakeFailureBackoffRetriesCorrectPackets();
     void FailsWhenHandshakeSendFails();
+    void ConnectFailureWithoutCallback();
+    void ConnectFailureWithCallback();
+    void DiscardsQueuedAckAcrossDisconnect();
+    void PendingReceiveReturnsRemoteDisconnect();
     void InterfaceDiscoveryRequiresSingleDevice();
 };
+
+namespace {
+
+void AssertConnectFailedState(
+    Core::Aacp::Session &session, FakeAacpTransport *transport, bool expectCallback)
+{
+    QVERIFY(!session.Connect(0x1234));
+    const auto state = session.GetState();
+    QCOMPARE(state.failureReason, Core::Aacp::SessionFailureReason::ConnectFailed);
+    QVERIFY(!state.connected);
+    QCOMPARE(transport->SentPacketCount(), 0U);
+    QVERIFY(!transport->IsConnected());
+    Q_UNUSED(expectCallback);
+}
+
+} // namespace
 
 void AacpSessionTests::CompletesHandshakeInOrder()
 {
@@ -112,42 +131,6 @@ void AacpSessionTests::DisconnectReturnsWhileReceivePending()
     QVERIFY(disconnectFuture.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
 }
 
-void AacpSessionTests::ManagerIgnoresStaleGenerationCallbacks()
-{
-    auto transport = std::make_unique<FakeAacpTransport>();
-    transport->autoRespond = true;
-    Core::Aacp::Session session{std::move(transport)};
-
-    QVERIFY(session.Connect(0x1234));
-    for (int i = 0; i < 200 && !session.GetState().handshakeComplete; ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    QVERIFY(session.GetState().handshakeComplete);
-    const auto staleGeneration = session.GetState().deviceGeneration;
-    session.Disconnect();
-
-    QVERIFY(session.Connect(0x5678));
-    for (int i = 0; i < 200 && !session.GetState().handshakeComplete; ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    const auto activeGeneration = session.GetState().deviceGeneration;
-    QVERIFY(activeGeneration != staleGeneration);
-    session.Disconnect();
-
-    Core::AirPods::Manager manager;
-    manager.SetActiveAacpGenerationForTesting(activeGeneration);
-    QSignalSpy stateSpy(&manager, &Core::AirPods::Manager::StateUpdated);
-
-    Core::Aacp::SessionState staleState;
-    staleState.connected = true;
-    staleState.handshakeComplete = true;
-    staleState.deviceGeneration = staleGeneration;
-    staleState.listeningMode = Core::Aap::ListeningMode::Adaptive;
-
-    manager.DeliverAacpStateForTesting(staleState, staleGeneration);
-    QVERIFY(stateSpy.isEmpty());
-}
-
 void AacpSessionTests::HandshakeFailureBackoffRetriesCorrectPackets()
 {
     auto transport = std::make_unique<FakeAacpTransport>();
@@ -177,18 +160,87 @@ void AacpSessionTests::FailsWhenHandshakeSendFails()
     QCOMPARE(session.GetState().failureReason, Core::Aacp::SessionFailureReason::HandshakeSendFailed);
 }
 
+void AacpSessionTests::ConnectFailureWithoutCallback()
+{
+    auto transport = std::make_unique<FakeAacpTransport>();
+    transport->connectResult = false;
+    auto *transportPtr = transport.get();
+    Core::Aacp::Session session{std::move(transport)};
+    AssertConnectFailedState(session, transportPtr, false);
+}
+
+void AacpSessionTests::ConnectFailureWithCallback()
+{
+    auto transport = std::make_unique<FakeAacpTransport>();
+    transport->connectResult = false;
+    auto *transportPtr = transport.get();
+    Core::Aacp::Session session{std::move(transport)};
+
+    std::atomic<int> callbackCount{0};
+    session.SetOnStateChanged([&](const Core::Aacp::SessionState &state, uint64_t) {
+        ++callbackCount;
+        QVERIFY(!state.connected);
+    });
+
+    QVERIFY(!session.Connect(0x1234));
+    QCOMPARE(session.GetState().failureReason, Core::Aacp::SessionFailureReason::ConnectFailed);
+    QVERIFY(!session.GetState().connected);
+    QCOMPARE(transportPtr->SentPacketCount(), 0U);
+    QVERIFY(!transportPtr->IsConnected());
+    QCOMPARE(callbackCount.load(), 1);
+}
+
+void AacpSessionTests::DiscardsQueuedAckAcrossDisconnect()
+{
+    auto transport = std::make_unique<FakeAacpTransport>();
+    transport->autoRespond = false;
+    auto *transportPtr = transport.get();
+    Core::Aacp::Session session{std::move(transport)};
+
+    QVERIFY(session.Connect(0x1234));
+    transportPtr->EnqueueResponse(std::vector<uint8_t>(
+        Core::Aap::Packets::Parse::kHandshakeAck.begin(),
+        Core::Aap::Packets::Parse::kHandshakeAck.end()));
+    session.Disconnect();
+
+    transportPtr->autoRespond = true;
+    QVERIFY(session.Connect(0x5678));
+    for (int i = 0; i < 200 && !session.GetState().handshakeComplete; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    QVERIFY(session.GetState().handshakeComplete);
+    session.Disconnect();
+}
+
+void AacpSessionTests::PendingReceiveReturnsRemoteDisconnect()
+{
+    FakeAacpTransport transport;
+    QVERIFY(transport.Connect(0x1234));
+
+    auto receiveFuture = std::async(std::launch::async, [&transport]() {
+        std::vector<uint8_t> buffer(16, 0);
+        return transport.Receive(buffer, 1000);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    transport.SimulateRemoteDisconnect();
+    QVERIFY(receiveFuture.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
+    QCOMPARE(receiveFuture.get(), Core::Aacp::ReceiveResult::RemoteDisconnect);
+}
+
 void AacpSessionTests::InterfaceDiscoveryRequiresSingleDevice()
 {
 #ifdef APD_OS_WIN
+    ApdAacp_ResetBridgeTestStateForTesting();
     ApdAacp_SetLoopbackModeForTesting(false);
-    ApdAacp_SetInterfacePathsForTesting(nullptr, 0);
+    ApdAacp_ClearInterfacePathsForTesting();
     QVERIFY(!ApdAacp_IsAvailable());
 
     const wchar_t *manyPaths[] = {L"\\\\.\\ApdAacp0", L"\\\\.\\ApdAacp1"};
     ApdAacp_SetInterfacePathsForTesting(manyPaths, 2);
     QVERIFY(!ApdAacp_IsAvailable());
 
-    ApdAacp_SetInterfacePathsForTesting(nullptr, 0);
+    ApdAacp_ClearInterfacePathsForTesting();
+    ApdAacp_ResetBridgeTestStateForTesting();
 #else
     QSKIP("Windows-only bridge availability test");
 #endif
