@@ -9,6 +9,8 @@
 #    include "../../../Driver/bridge/apd_aacp_bridge.h"
 #endif
 
+#include "../Aap/AapPackets.h"
+
 namespace Core::Aacp {
 
 bool WinTransport::IsAvailable() const
@@ -50,12 +52,11 @@ bool WinTransport::Send(std::span<const uint8_t> data)
 bool WinTransport::Receive(std::vector<uint8_t> &buffer, uint32_t timeoutMs)
 {
 #ifdef APD_OS_WIN
-    std::size_t length = buffer.capacity();
-    if (length == 0) {
-        buffer.resize(512);
-        length = buffer.size();
+    if (buffer.size() < Aap::kMaxPacketSize) {
+        buffer.resize(Aap::kMaxPacketSize);
     }
 
+    std::size_t length = buffer.size();
     if (!ApdAacp_Receive(buffer.data(), &length, timeoutMs)) {
         return false;
     }

@@ -21,6 +21,7 @@ namespace Core::Aap {
 
 inline constexpr wchar_t kAapServiceUuid[] = L"74EC2172-0BAD-4D01-8F77-997B2BE0722A";
 inline constexpr uint16_t kAapL2capPsm = 0x1001;
+inline constexpr std::size_t kMaxPacketSize = 512;
 
 namespace Packets {
 

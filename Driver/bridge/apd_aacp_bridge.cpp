@@ -6,12 +6,18 @@
 #define APD_AACP_BRIDGE_EXPORTS
 #include "apd_aacp_bridge.h"
 
-#include <atomic>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <vector>
 
+#include <windows.h>
+#include <cfgmgr32.h>
+#include <setupapi.h>
+
 #include "../shared/apd_aacp_public.h"
+
+#pragma comment(lib, "setupapi.lib")
 
 namespace {
 
@@ -21,25 +27,46 @@ std::vector<uint8_t> g_loopbackBuffer;
 bool g_loopbackMode = true;
 uint64_t g_connectedAddress = 0;
 
+std::wstring FindDeviceInterfacePath()
+{
+    ULONG bufferLength = 0;
+    CONFIGRET configResult = CM_Get_Device_Interface_List_SizeW(
+        &bufferLength, (LPGUID)&GUID_DEVINTERFACE_APD_AACP, nullptr, CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
+    if (configResult != CR_SUCCESS || bufferLength <= 1) {
+        return {};
+    }
+
+    std::vector<wchar_t> buffer(bufferLength, L'\0');
+    configResult = CM_Get_Device_Interface_ListW(
+        (LPGUID)&GUID_DEVINTERFACE_APD_AACP,
+        nullptr,
+        buffer.data(),
+        bufferLength,
+        CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
+    if (configResult != CR_SUCCESS || buffer.front() == L'\0') {
+        return {};
+    }
+
+    return std::wstring{buffer.data()};
+}
+
 bool OpenDriverDevice()
 {
     if (g_deviceHandle != INVALID_HANDLE_VALUE) {
         return true;
     }
 
-    const wchar_t *devicePath =
-        L"\\\\.\\ApdAacpLoopback"; // Development loopback device interface name.
-
-    g_deviceHandle = CreateFileW(
-        devicePath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-
-    if (g_deviceHandle != INVALID_HANDLE_VALUE) {
-        g_loopbackMode = false;
-        return true;
+    const auto devicePath = FindDeviceInterfacePath();
+    if (!devicePath.empty()) {
+        g_deviceHandle = CreateFileW(
+            devicePath.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (g_deviceHandle != INVALID_HANDLE_VALUE) {
+            g_loopbackMode = false;
+            return true;
+        }
     }
 
-    // Driver not installed: fall back to in-process loopback for protocol testing.
     g_loopbackMode = true;
     return true;
 }
@@ -56,19 +83,16 @@ bool ReceiveViaDriver(uint8_t *buffer, std::size_t *inOutLength, uint32_t timeou
 {
     (void)timeoutMs;
 
-    APD_AACP_RECEIVE_OUTPUT output{};
     DWORD bytesReturned = 0;
     if (!DeviceIoControl(
-            g_deviceHandle, IOCTL_APD_AACP_RECEIVE, nullptr, 0, &output, sizeof(output),
-            &bytesReturned, nullptr))
+            g_deviceHandle, IOCTL_APD_AACP_RECEIVE, nullptr, 0, buffer,
+            static_cast<DWORD>(*inOutLength), &bytesReturned, nullptr))
     {
         return false;
     }
 
-    const auto copyLength = std::min<std::size_t>(*inOutLength, output.BytesReturned);
-    std::memcpy(buffer, output.Data, copyLength);
-    *inOutLength = copyLength;
-    return copyLength > 0;
+    *inOutLength = bytesReturned;
+    return bytesReturned > 0;
 }
 
 } // namespace
@@ -87,14 +111,10 @@ extern "C" bool ApdAacp_Connect(uint64_t bluetoothAddress)
     }
 
     if (!g_loopbackMode) {
-        APD_AACP_CONNECT_INPUT input{};
-        input.BluetoothAddress = bluetoothAddress;
-        input.L2capPsm = 0x1001;
-
         DWORD bytesReturned = 0;
         if (!DeviceIoControl(
-                g_deviceHandle, IOCTL_APD_AACP_CONNECT, &input, sizeof(input), nullptr, 0,
-                &bytesReturned, nullptr))
+                g_deviceHandle, IOCTL_APD_AACP_CONNECT, nullptr, 0, nullptr, 0, &bytesReturned,
+                nullptr))
         {
             return false;
         }

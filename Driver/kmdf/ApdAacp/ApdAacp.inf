@@ -1,0 +1,62 @@
+;
+; ApdAacp.inf -- KMDF L2CAP bridge for AirPods AACP (PSM 0x1001).
+;
+
+[Version]
+Signature = "$WINDOWS NT$"
+Class = Bluetooth
+ClassGuid = {e0cbf06c-cd8b-4647-bb8a-263b43f0f974}
+Provider = %ManufacturerName%
+CatalogFile = ApdAacp.cat
+DriverVer = 08/31/2026,0.1.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+ApdAacp.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTamd64
+
+[Standard.NTamd64]
+%DeviceDesc% = ApdAacp_Device, BTHENUM\{74ec2172-0bad-4d01-8f77-997b2be0722a}
+
+[ApdAacp_Device.NT]
+CopyFiles = ApdAacp_CopyFiles
+
+[ApdAacp_CopyFiles]
+ApdAacp.sys
+
+[ApdAacp_Device.NT.Services]
+AddService = ApdAacp, 0x00000002, ApdAacp_Service
+
+[ApdAacp_Service]
+DisplayName = %ServiceDesc%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %13%\ApdAacp.sys
+
+[ApdAacp_Device.NT.HW]
+AddReg = ApdAacp_AddReg
+
+[ApdAacp_AddReg]
+HKR,,DeviceCharacteristics,0x10001,0x0100
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)"
+
+[ApdAacp_Device.NT.Wdf]
+KmdfService = ApdAacp, ApdAacp_wdfsect
+
+[ApdAacp_wdfsect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+ManufacturerName = "AirPodsDesktop"
+DiskName = "AirPodsDesktop AACP Installation Disk"
+DeviceDesc = "AirPodsDesktop AAP L2CAP Bridge"
+ServiceDesc = "AirPodsDesktop AAP L2CAP Bridge Service"

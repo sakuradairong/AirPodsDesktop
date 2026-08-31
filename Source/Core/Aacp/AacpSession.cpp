@@ -5,6 +5,9 @@
 
 #include "AacpSession.h"
 
+#include <chrono>
+#include <thread>
+
 #include "../Aap/AapNotificationParser.h"
 #include "../Aap/AapPackets.h"
 #include "../Logger.h"
@@ -13,6 +16,11 @@ namespace Core::Aacp {
 
 Session::Session(std::unique_ptr<Transport> transport) : _transport{std::move(transport)} {}
 
+Session::~Session()
+{
+    Disconnect();
+}
+
 bool Session::IsAvailable() const
 {
     return _transport && _transport->IsAvailable();
@@ -20,23 +28,36 @@ bool Session::IsAvailable() const
 
 bool Session::Connect(uint64_t bluetoothAddress)
 {
-    std::lock_guard lock{_mutex};
+    {
+        std::lock_guard lock{_mutex};
 
-    if (!_transport->Connect(bluetoothAddress)) {
-        LOG(Warn, "AACP transport connect failed for address {:#x}", bluetoothAddress);
-        return false;
+        if (!_transport->Connect(bluetoothAddress)) {
+            LOG(Warn, "AACP transport connect failed for address {:#x}", bluetoothAddress);
+            return false;
+        }
+
+        _handshakeStep = HandshakeStep::None;
+        SessionState state;
+        state.connected = true;
+        _state = state;
+        _running = true;
     }
 
-    _handshakeStep = HandshakeStep::None;
-    SessionState state;
-    state.connected = true;
-    UpdateState(state);
+    UpdateState(GetState());
     SendHandshake();
+
+    _receiveThread = std::jthread{[this](std::stop_token stopToken) { ReceiveLoop(stopToken); }};
     return true;
 }
 
 void Session::Disconnect()
 {
+    _running = false;
+    _receiveThread.request_stop();
+    if (_receiveThread.joinable()) {
+        _receiveThread.join();
+    }
+
     std::lock_guard lock{_mutex};
     _transport->Disconnect();
     _handshakeStep = HandshakeStep::None;
@@ -70,10 +91,14 @@ void Session::SetOnStateChanged(StateCallback callback)
 
 void Session::PumpOnce()
 {
-    std::vector<uint8_t> buffer;
-    buffer.resize(512);
+    if (!_running.load()) {
+        return;
+    }
 
-    if (!_transport->Receive(buffer, 100)) {
+    std::vector<uint8_t> buffer;
+    buffer.resize(Aap::kMaxPacketSize);
+
+    if (!_transport->Receive(buffer, 5000)) {
         return;
     }
 
@@ -84,6 +109,16 @@ void Session::PumpOnce()
     }
 
     HandleNotification(*notification);
+}
+
+void Session::ReceiveLoop(std::stop_token stopToken)
+{
+    using namespace std::chrono_literals;
+
+    while (!stopToken.stop_requested() && _running.load()) {
+        PumpOnce();
+        std::this_thread::sleep_for(10ms);
+    }
 }
 
 void Session::UpdateState(const SessionState &state)

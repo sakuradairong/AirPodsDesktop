@@ -7,28 +7,40 @@ AirPodsDesktop integrates the Apple Accessory Communication Protocol (AACP) base
 - **BLE path** (existing): Proximity Pairing advertisements for battery, lid, and in-ear state.
 - **AACP path** (new): L2CAP control channel for listening modes, conversational awareness, and accurate battery notifications.
 
-When the AACP session is connected, control state and battery values from AACP take priority over BLE.
+When the AACP session is connected, control state from AACP takes priority over BLE.
 
-## Windows Driver Requirement
+```text
+AirPodsDesktop.exe
+  -> apd_core (AacpSession)
+    -> apd_aacp_bridge.dll
+      -> ApdAacp.sys (KMDF, optional)
+        -> AirPods L2CAP PSM 0x1001
+```
 
-Windows does not expose a reliable user-mode API for the AirPods AACP L2CAP channel (service UUID `74EC2172-0BAD-4D01-8F77-997B2BE0722A`, PSM `0x1001`). A KMDF profile driver is required for full control on real hardware.
+## Windows Driver
 
-This repository includes:
+Windows does not expose a reliable user-mode API for the AirPods AACP L2CAP channel. The KMDF driver in [`Driver/kmdf/ApdAacp`](kmdf/ApdAacp) opens PSM `0x1001` via `BRB_L2CA_OPEN_CHANNEL` and exposes IOCTLs to user mode.
 
-- `Driver/shared/apd_aacp_public.h` — IOCTL contract
-- `Driver/bridge/apd_aacp_bridge.dll` — user-mode bridge (loopback fallback when driver is absent)
-- `Driver/kmdf/` — driver project placeholder (see README there)
+### Build the driver
 
-### Development loopback mode
+```powershell
+cd Driver\kmdf
+.\build-driver.ps1
+```
 
-Without the kernel driver, the bridge operates in loopback mode so packet generation and the application UI can be tested without hardware.
+### Install for development
 
-### Real device testing
+```powershell
+.\install-test-driver.ps1 -TrustCert -EnableTestSigning
+```
 
-1. Build and test-sign the KMDF driver (see `Driver/kmdf/README.md`).
-2. Pair AirPods in Windows and open the case once.
-3. Install the driver package with test-signing enabled.
-4. Enable **AACP control** in settings (enabled by default).
+See [`Driver/kmdf/README.md`](../Driver/kmdf/README.md) for prerequisites and troubleshooting.
+
+### Without the driver
+
+- Battery / ear detection via BLE still works
+- Tray listening-mode controls stay disabled (`aacpConnected == false`)
+- The bridge falls back to in-process loopback for protocol testing
 
 ## Tray Controls
 
@@ -37,14 +49,17 @@ When AACP is connected and the model supports noise control:
 - **Listening Mode**: Off / Noise Cancellation / Transparency / Adaptive
 - **Conversational Awareness**: toggle
 
+## Settings
+
+- `aacp_enabled` (default: true) — attempt AACP session when the bound device connects
+
 ## Protocol Reference
 
-See LibrePods documentation:
+LibrePods documentation:
 
-- `docs/control_commands.md`
-- `docs/opcodes.md`
-- `docs/AAP Definitions.md`
+- [control_commands.md](https://github.com/kavishdevar/librepods/blob/main/docs/control_commands.md)
+- [opcodes.md](https://github.com/kavishdevar/librepods/blob/main/docs/opcodes.md)
 
 ## Credits
 
-Protocol knowledge and packet formats are derived from the LibrePods project (GPLv3).
+Protocol knowledge derived from the LibrePods project (GPLv3).

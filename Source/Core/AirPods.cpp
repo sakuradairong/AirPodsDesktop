@@ -345,7 +345,6 @@ void Manager::StartAacpSession()
 
     if (_aacpSession.Connect(_boundDevice->GetAddress())) {
         LOG(Info, "AACP session started.");
-        _aacpSession.PumpOnce();
     }
 }
 

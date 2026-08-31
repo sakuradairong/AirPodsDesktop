@@ -1,26 +1,65 @@
-# AACP KMDF Driver (Experimental)
+# AACP KMDF Driver
 
-This directory will contain the Windows KMDF L2CAP bridge driver for AirPods AACP control.
+Windows kernel-mode L2CAP bridge for AirPods AACP control (PSM `0x1001`).
 
-## Status
+## Layout
 
-The user-mode bridge (`Driver/bridge/apd_aacp_bridge.dll`) is implemented with a loopback fallback. The kernel driver is planned to:
+```text
+Driver/kmdf/ApdAacp/
+  Driver.c / Device.c / Queue.c / L2cap.c
+  Driver.h
+  ApdAacp.inf
+  ApdAacp.vcxproj
+```
 
-1. Bind to `BTHENUM\{74EC2172-0BAD-4D01-8F77-997B2BE0722A}`
-2. Open L2CAP PSM `0x1001` via `BRB_L2CA_OPEN_CHANNEL`
-3. Expose `GUID_DEVINTERFACE_APD_AACP` with CONNECT / SEND / RECEIVE IOCTLs
+The driver binds to the Apple AAP service UUID advertised by paired AirPods:
 
-Reference implementations:
+`BTHENUM\{74ec2172-0bad-4d01-8f77-997b2be0722a}`
 
-- [librepods-windows](https://github.com/ivLis-Studio/librepods-windows) `native/driver/kmdf`
-- [PodBridge](https://github.com/bhemsen/PodBridge) `driver/PodBridgeAAP`
+It exposes the user-mode device interface `GUID_DEVINTERFACE_APD_AACP` with IOCTLs defined in [`Driver/shared/apd_aacp_public.h`](../shared/apd_aacp_public.h).
 
-## Build Requirements
+## Build
 
-- Visual Studio 2022 with Desktop C++ workload
-- Windows Driver Kit (WDK)
-- Test certificate for development installs
+Requirements:
 
-## Installation (development)
+- Visual Studio 2022 with Desktop C++
+- Windows Driver Kit (WDK) 10
 
-Development driver packages require Windows test-signing. See `Docs/AACP.md` for the full workflow.
+```powershell
+cd Driver\kmdf
+.\build-driver.ps1
+```
+
+Output: `Build\Driver\x64\Release\`
+
+## Install (development)
+
+Development packages must be test-signed. From an elevated PowerShell:
+
+```powershell
+cd Driver\kmdf
+.\install-test-driver.ps1 -TrustCert -EnableTestSigning
+```
+
+Reboot if test-signing was just enabled, then run the install command again.
+
+Before installing:
+
+1. Pair AirPods in Windows Bluetooth settings
+2. Open the charging case once so Windows enumerates the AAP `BTHENUM` service node
+
+Verify in Device Manager or PowerShell:
+
+```powershell
+Get-PnpDevice | Where-Object { $_.FriendlyName -like '*AirPodsDesktop*' }
+```
+
+## Runtime
+
+When the driver is loaded, `apd_aacp_bridge.dll` discovers the device interface automatically and the tray **Listening Mode** controls become active after the AACP handshake completes.
+
+Without the driver, AirPodsDesktop continues in BLE-only mode and the bridge uses an in-process loopback fallback for development.
+
+## Security note
+
+This driver is for development/testing with test-signing. Production distribution requires Microsoft attestation signing.
