@@ -113,6 +113,7 @@ public:
                     auto *out = static_cast<uint8_t *>(receiveBuffer);
                     for (DWORD i = 0; i < script.overlappedBytes && i < script.payload.size();
                          ++i)
+                    {
                         out[i] = script.payload[i];
                     }
                 }
@@ -162,8 +163,11 @@ public:
 
                 {
                     std::unique_lock startLock{receiveStartMutex_};
+                    if (blockReceiveStart_) {
+                        receiveStartBlocked.store(true);
+                    }
                     receiveStartCv_.wait(startLock, [this]() { return !blockReceiveStart_; });
-                    receiveStartBlocked_.store(false);
+                    receiveStartBlocked.store(false);
                     receiveStartCv_.notify_all();
                 }
 
@@ -245,13 +249,8 @@ public:
 
     void SetBlockReceiveStart(bool block)
     {
-        {
-            std::lock_guard lock{receiveStartMutex_};
-            blockReceiveStart_ = block;
-        }
-        if (block) {
-            receiveStartBlocked_.store(true);
-        }
+        std::lock_guard lock{receiveStartMutex_};
+        blockReceiveStart_ = block;
     }
 
     void ReleaseReceiveStart()
@@ -265,7 +264,7 @@ public:
 
     bool IsReceiveStartBlocked() const
     {
-        return receiveStartBlocked_.load();
+        return receiveStartBlocked.load();
     }
 
     std::vector<std::string> CallLogSnapshot() const
@@ -803,6 +802,7 @@ void AacpBridgeIoTests::StartCancelRace()
     script.PushReceiveScript(plan);
     script.SetBlockReceiveStart(true);
     env.Connect();
+    const uint32_t epochAfterConnect = ApdAacp_GetConnectionEpochForTesting();
 
     std::atomic<bool> disconnectReturned{false};
     auto receiveFuture = std::async(std::launch::async, [&env]() {
@@ -820,6 +820,13 @@ void AacpBridgeIoTests::StartCancelRace()
     });
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
     QVERIFY2(!disconnectReturned.load(), "Disconnect returned before RECEIVE unblocked");
+    QVERIFY2(
+        WaitUntil(
+            [epochAfterConnect]() {
+                return ApdAacp_GetConnectionEpochForTesting() > epochAfterConnect;
+            },
+            std::chrono::milliseconds(500)),
+        "Disconnect must bump epoch before RECEIVE unblocks");
 
     script.ReleaseReceiveStart();
     QVERIFY2(
@@ -847,6 +854,7 @@ void AacpBridgeIoTests::EpochRace()
         plan.overlappedBytes = 4;
         plan.payload = {0xDE, 0xAD, static_cast<uint8_t>(iteration & 0xFF),
                         static_cast<uint8_t>((iteration >> 8) & 0xFF)};
+        script.SetBlockWait(true);
         script.PushReceiveScript(plan);
         env.Connect();
 
@@ -854,7 +862,11 @@ void AacpBridgeIoTests::EpochRace()
         auto receiveFuture = std::async(std::launch::async, [&env, &buffer]() {
             return env.Receive(buffer, 2000);
         });
+        QVERIFY2(WaitUntil([&script]() { return script.waitEntered.load(); },
+                           std::chrono::milliseconds(500)),
+            "Receive must enter wait before Disconnect");
         ApdAacp_Disconnect();
+        script.ReleaseWait();
         QVERIFY(receiveFuture.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
         QCOMPARE(receiveFuture.get(), -2);
         for (const auto byte : buffer) {

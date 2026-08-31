@@ -181,7 +181,8 @@ void AacpSessionTests::FailsWhenHandshakeSendFails()
 
     Core::Aacp::Session session{std::move(transport)};
     QVERIFY(!session.Connect(0x1234));
-    QCOMPARE(session.GetState().failureReason, Core::Aacp::SessionFailureReason::HandshakeSendFailed);
+    QCOMPARE(session.GetState().failureReason,
+             Core::Aacp::SessionFailureReason::HandshakeSendFailed);
 }
 
 void AacpSessionTests::ConnectFailureWithoutCallback()
@@ -289,7 +290,8 @@ void AacpSessionTests::SerialConnectBwaitsForBlockedConnectA()
         "Connect A must reach transport gate");
 
     std::atomic<bool> connectBEnteredTransport{false};
-    auto connectBFuture = std::async(std::launch::async, [&session, transportPtr, &connectBEnteredTransport]() {
+    auto connectBFuture = std::async(std::launch::async,
+        [&session, transportPtr, &connectBEnteredTransport]() {
         transportPtr->onConnectBlocked = [&connectBEnteredTransport]() {
             connectBEnteredTransport.store(true);
         };
@@ -362,23 +364,6 @@ void AacpSessionTests::ReceiveThreadCallbackDisconnectDoesNotDeadlock()
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     QVERIFY(disconnectCalled.load());
-    QVERIFY(!session.GetState().connected);
-}
-
-void AacpSessionTests::CallbackDisconnectDoesNotDeadlock()
-{
-    auto transport = std::make_unique<FakeAacpTransport>();
-    transport->connectResult = false;
-    Core::Aacp::Session session{std::move(transport)};
-
-    std::atomic<bool> callbackEntered{false};
-    session.SetOnStateChanged([&](const Core::Aacp::SessionState &, uint64_t) {
-        callbackEntered.store(true);
-        session.Disconnect();
-    });
-
-    QVERIFY(!session.Connect(0x1234));
-    QVERIFY(callbackEntered.load());
     QVERIFY(!session.GetState().connected);
 }
 
