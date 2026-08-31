@@ -44,9 +44,12 @@ struct Port {
 
     std::function<BOOL(HANDLE)> resetEvent{ResetEvent};
 
-    std::function<HANDLE(LPSECURITY_ATTRIBUTES, BOOL, BOOL, LPCWSTR)> createEventW{CreateEventW};
+    std::function<HANDLE(LPSECURITY_ATTRIBUTES, BOOL, BOOL, LPCWSTR)> createEventW{
+        CreateEventW};
 
     std::function<VOID(DWORD)> sleep{Sleep};
+
+    std::function<DWORD()> getLastError{GetLastError};
 };
 
 APD_AACP_IO_API Port &GetPort();

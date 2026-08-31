@@ -26,8 +26,5 @@ APD_AACP_API void ApdAacp_Disconnect();
 APD_AACP_API bool ApdAacp_Send(const uint8_t *data, std::size_t length);
 APD_AACP_API int ApdAacp_Receive(uint8_t *buffer, std::size_t *inOutLength, uint32_t timeoutMs);
 APD_AACP_API void ApdAacp_CancelReceive();
-APD_AACP_API void ApdAacp_SetLoopbackModeForTesting(bool enabled);
-APD_AACP_API void ApdAacp_SetInterfacePathsForTesting(const wchar_t *const *paths, std::size_t count);
-APD_AACP_API void ApdAacp_SetLoopbackReceiveDelayForTesting(uint32_t delayMs);
 
 } // extern "C"
