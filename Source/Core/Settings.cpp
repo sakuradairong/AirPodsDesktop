@@ -133,6 +133,15 @@ void OnApply_battery_on_taskbar(const Fields &newFields)
     });
 }
 
+void OnApply_aacp_enabled(const Fields &newFields)
+{
+    LOG(Info, "OnApply_aacp_enabled: {}", newFields.aacp_enabled);
+
+    Impl::NotifyApplyObserver([&](ApplyObserver &observer) {
+        observer.OnAacpEnabledChanged(newFields.aacp_enabled);
+    });
+}
+
 class Manager : public Helper::Singleton<Manager>
 {
 protected:

@@ -39,9 +39,30 @@ TrayIcon::TrayIcon(std::function<int()> getCurrentLocaleIndex)
     connect(
         this, &TrayIcon::OnTrayIconBatteryChangedSafely, this, &TrayIcon::OnTrayIconBatteryChanged);
 
+    _actionConversationalAwareness->setCheckable(true);
+    connect(
+        _actionConversationalAwareness, &QAction::triggered, this,
+        &TrayIcon::OnConversationalAwarenessTriggered);
+
+    const auto addListeningModeAction = [&](Core::Aap::ListeningMode mode, const QString &label) {
+        auto *action = _listeningModeMenu->addAction(label);
+        action->setCheckable(true);
+        action->setData(static_cast<int>(mode));
+        _listeningModeGroup->addAction(action);
+    };
+    addListeningModeAction(Core::Aap::ListeningMode::Off, tr("Off"));
+    addListeningModeAction(Core::Aap::ListeningMode::NoiseCancellation, tr("Noise Cancellation"));
+    addListeningModeAction(Core::Aap::ListeningMode::Transparency, tr("Transparency"));
+    addListeningModeAction(Core::Aap::ListeningMode::Adaptive, tr("Adaptive"));
+    connect(
+        _listeningModeGroup, &QActionGroup::triggered, this, &TrayIcon::OnListeningModeTriggered);
+
     _actionNewVersion->setVisible(false);
 
     _menu->addAction(_actionNewVersion);
+    _menu->addSeparator();
+    _menu->addMenu(_listeningModeMenu);
+    _menu->addAction(_actionConversationalAwareness);
     _menu->addSeparator();
     _menu->addAction(_actionSettings);
     _menu->addSeparator();
@@ -57,6 +78,7 @@ void TrayIcon::UpdateState(const Core::AirPods::State &state)
 {
     _status = Status::Updating;
     _airPodsState = state;
+    UpdateListeningModeMenu(state);
     Repaint();
 }
 
@@ -361,6 +383,47 @@ void TrayIcon::OnTrayIconBatteryChanged(Core::Settings::TrayIconBatteryBehavior 
 {
     _trayIconBatteryBehavior = value;
     Repaint();
+}
+
+void TrayIcon::OnListeningModeTriggered(QAction *action)
+{
+    if (action == nullptr) {
+        return;
+    }
+
+    emit ListeningModeRequested(static_cast<Core::Aap::ListeningMode>(action->data().toInt()));
+}
+
+void TrayIcon::OnConversationalAwarenessTriggered()
+{
+    emit ConversationalAwarenessToggled(_actionConversationalAwareness->isChecked());
+}
+
+void TrayIcon::UpdateListeningModeMenu(const Core::AirPods::State &state)
+{
+    const bool supportsListeningMode = Core::Aap::SupportsListeningMode(state.model);
+    const bool enabled = supportsListeningMode && state.aacpConnected;
+    _listeningModeMenu->setEnabled(enabled);
+    _actionConversationalAwareness->setEnabled(enabled);
+
+    if (state.conversationalAwareness.has_value()) {
+        _actionConversationalAwareness->blockSignals(true);
+        _actionConversationalAwareness->setChecked(state.conversationalAwareness.value());
+        _actionConversationalAwareness->blockSignals(false);
+    }
+
+    if (!state.listeningMode.has_value()) {
+        return;
+    }
+
+    for (auto *action : _listeningModeGroup->actions()) {
+        if (static_cast<Core::Aap::ListeningMode>(action->data().toInt()) == state.listeningMode) {
+            action->blockSignals(true);
+            action->setChecked(true);
+            action->blockSignals(false);
+            break;
+        }
+    }
 }
 
 } // namespace Gui

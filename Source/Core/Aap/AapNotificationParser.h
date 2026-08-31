@@ -1,0 +1,66 @@
+//
+// AirPodsDesktop - AirPods Desktop User Experience Enhancement Program.
+// Copyright (C) 2021-2022 SpriteOvO
+//
+// Protocol definitions derived from LibrePods (GPLv3).
+// Copyright (C) 2025 LibrePods contributors
+//
+
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <vector>
+
+#include "../AirPods.h"
+#include "ListeningMode.h"
+
+namespace Core::Aap {
+
+enum class NotificationKind {
+    HandshakeAck,
+    FeaturesAck,
+    BatteryStatus,
+    ListeningModeChanged,
+    ConversationalAwarenessChanged,
+    Metadata,
+    Unknown,
+};
+
+struct BatteryComponent {
+    enum class Component : uint8_t {
+        Headset = 0x01,
+        Right = 0x02,
+        Left = 0x04,
+        Case = 0x08,
+    };
+
+    enum class Status : uint8_t {
+        Charging = 0x01,
+        Discharging = 0x02,
+        Disconnected = 0x04,
+    };
+
+    Component component{Component::Left};
+    uint8_t level{0};
+    Status status{Status::Disconnected};
+};
+
+struct ParsedNotification {
+    NotificationKind kind{NotificationKind::Unknown};
+    std::vector<BatteryComponent> batteries;
+    std::optional<ListeningMode> listeningMode;
+    std::optional<bool> conversationalAwareness;
+    std::string deviceName;
+    std::string modelNumber;
+    std::string manufacturer;
+};
+
+class NotificationParser
+{
+public:
+    static std::optional<ParsedNotification> Parse(std::span<const uint8_t> data);
+};
+
+} // namespace Core::Aap

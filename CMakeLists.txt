@@ -292,6 +292,8 @@ set(
 set(
     APD_DOMAIN_CODE_FILES
 
+    "Source/Core/Aap/AapPackets.cpp"
+    "Source/Core/Aap/AapNotificationParser.cpp"
     "Source/Core/AirPodsAdvertisement.cpp"
     "Source/Core/AirPodsStateManager.cpp"
     "Source/Core/AppleCP.cpp"
@@ -300,6 +302,8 @@ set(
 set(
     APD_CORE_CODE_FILES
 
+    "Source/Core/Aacp/AacpTransport_win.cpp"
+    "Source/Core/Aacp/AacpSession.cpp"
     "Source/Core/Debug.cpp"
     "Source/Core/Update.cpp"
     "Source/Core/AirPods.cpp"
@@ -339,6 +343,13 @@ if (WIN32)
         "Source/Core/Bluetooth_win.cpp"
         "Source/Core/GlobalMedia_win.cpp"
     )
+    add_library(apd_aacp_bridge SHARED
+        "Driver/bridge/apd_aacp_bridge.cpp"
+    )
+    target_include_directories(apd_aacp_bridge PUBLIC "${CMAKE_SOURCE_DIR}/Driver/bridge")
+    target_include_directories(apd_aacp_bridge PRIVATE "${CMAKE_SOURCE_DIR}/Driver/shared")
+    target_compile_definitions(apd_aacp_bridge PRIVATE APD_AACP_BRIDGE_EXPORTS)
+    set_target_properties(apd_aacp_bridge PROPERTIES OUTPUT_NAME "apd_aacp_bridge")
     list(APPEND APD_APP_CODE_FILES
         "Source/Resource/Application.manifest"
         "Source/Resource/Resource.rc"
@@ -471,6 +482,11 @@ target_link_libraries(
     magic_enum::magic_enum
     Boost::pfr
 )
+
+if (WIN32)
+    target_link_libraries(apd_core PRIVATE apd_aacp_bridge)
+    target_include_directories(apd_core PRIVATE "${CMAKE_SOURCE_DIR}/Driver/bridge")
+endif()
 
 target_link_libraries(
     apd_presentation

@@ -24,6 +24,8 @@
 #include <QMenu>
 #include <QAction>
 
+#include <QActionGroup>
+
 #include "../Core/AirPods.h"
 #include "../Core/Update.h"
 #include "Base.h"
@@ -56,6 +58,8 @@ Q_SIGNALS:
     void ShowMainWindowRequested();
     void UserUpdateRequested(const Core::Update::ReleaseInfo &releaseInfo);
     void ToolTipChanged(const QString &text);
+    void ListeningModeRequested(Core::Aap::ListeningMode mode);
+    void ConversationalAwarenessToggled(bool enabled);
 
 private:
     QSystemTrayIcon *_tray = new QSystemTrayIcon{this};
@@ -64,6 +68,10 @@ private:
     QAction *_actionSettings = new QAction{tr("Settings"), this};
     QAction *_actionAbout = new QAction{tr("About"), this};
     QAction *_actionQuit = new QAction{tr("Quit"), this};
+    QMenu *_listeningModeMenu = new QMenu{tr("Listening Mode"), this};
+    QActionGroup *_listeningModeGroup = new QActionGroup{this};
+    QAction *_actionConversationalAwareness =
+        new QAction{tr("Conversational Awareness"), this};
     Core::Settings::TrayIconBatteryBehavior _trayIconBatteryBehavior{
         Core::Settings::TrayIconBatteryBehavior::Disable};
     Status _status{Status::Unavailable};
@@ -82,6 +90,9 @@ private:
     void OnAboutClicked();
     void OnIconClicked(QSystemTrayIcon::ActivationReason reason);
     void OnTrayIconBatteryChanged(Core::Settings::TrayIconBatteryBehavior value);
+    void OnListeningModeTriggered(QAction *action);
+    void OnConversationalAwarenessTriggered();
+    void UpdateListeningModeMenu(const Core::AirPods::State &state);
 
 protected:
     SettingsWindow _settingsWindow;

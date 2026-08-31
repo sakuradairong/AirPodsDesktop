@@ -8,6 +8,8 @@
 
 #include <Config.h>
 #include "Source/Core/AirPods.h"
+#include "Source/Core/Aap/AapPackets.h"
+#include "Source/Core/Aap/AapNotificationParser.h"
 #include "Source/Core/Settings.h"
 #include "Source/Core/SettingsRepository.h"
 #include "Source/Core/Update.h"
@@ -36,6 +38,7 @@ public:
     void OnDeviceAddressChanged(uint64_t) override {}
     void OnTrayIconBatteryChanged(Core::Settings::TrayIconBatteryBehavior) override {}
     void OnTaskbarBatteryChanged(Core::Settings::TaskbarStatusBehavior) override {}
+    void OnAacpEnabledChanged(bool) override {}
 
     bool autoRun{false};
     int autoRunChanges{0};
@@ -108,6 +111,9 @@ private Q_SLOTS:
     void PresentsMainWindowDeviceState();
     void PresentsMainWindowCaseBattery();
     void MapsMainWindowAnimationResources();
+    void BuildsListeningModePackets();
+    void ParsesListeningModeNotifications();
+    void ParsesBatteryNotifications();
 };
 
 void AirPodsDomainTests::RejectsMalformedPackets()
@@ -460,6 +466,44 @@ void AirPodsDomainTests::MapsMainWindowAnimationResources()
             QFile::exists(QString{APD_SOURCE_DIR} + "/Source/Resource/" + entry),
             qPrintable(QString{"animation file missing: %1"}.arg(entry)));
     }
+}
+
+void AirPodsDomainTests::BuildsListeningModePackets()
+{
+    const auto anc = Core::Aap::Packets::NoiseControl::ForMode(
+        Core::Aap::ListeningMode::NoiseCancellation);
+    QCOMPARE(anc.size(), 11U);
+    QCOMPARE(static_cast<int>(anc[6]), 0x0D);
+    QCOMPARE(static_cast<int>(anc[7]), 0x02);
+
+    const auto handshake = Core::Aap::Packets::Connection::kHandshake;
+    QCOMPARE(handshake.size(), 16U);
+    QCOMPARE(static_cast<int>(handshake[4]), 0x01);
+}
+
+void AirPodsDomainTests::ParsesListeningModeNotifications()
+{
+    const auto packet = Core::Aap::Packets::NoiseControl::ForMode(
+        Core::Aap::ListeningMode::Transparency);
+    const auto notification = Core::Aap::NotificationParser::Parse(packet);
+    QVERIFY(notification.has_value());
+    QCOMPARE(notification->kind, Core::Aap::NotificationKind::ListeningModeChanged);
+    QVERIFY(notification->listeningMode.has_value());
+    QCOMPARE(
+        static_cast<int>(*notification->listeningMode),
+        static_cast<int>(Core::Aap::ListeningMode::Transparency));
+}
+
+void AirPodsDomainTests::ParsesBatteryNotifications()
+{
+    std::vector<uint8_t> packet = {0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x02,
+                                   0x04, 0x01, 0x55, 0x02, 0x01,
+                                   0x02, 0x01, 0x44, 0x02, 0x01};
+    const auto notification = Core::Aap::NotificationParser::Parse(packet);
+    QVERIFY(notification.has_value());
+    QCOMPARE(notification->kind, Core::Aap::NotificationKind::BatteryStatus);
+    QCOMPARE(notification->batteries.size(), 2);
+    QCOMPARE(static_cast<int>(notification->batteries[0].level), 0x55);
 }
 
 QTEST_GUILESS_MAIN(AirPodsDomainTests)

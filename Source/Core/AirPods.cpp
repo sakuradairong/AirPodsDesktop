@@ -34,6 +34,11 @@ Manager::Manager(QObject *parent) : QObject{parent}
         QMetaObject::invokeMethod(this, [this] { emit Disconnected(); }, Qt::QueuedConnection);
     });
 
+    _aacpSession.SetOnStateChanged([this](const Aacp::SessionState &sessionState) {
+        QMetaObject::invokeMethod(
+            this, [this, sessionState] { OnAacpStateChanged(sessionState); }, Qt::QueuedConnection);
+    });
+
     _adWatcher.CbReceived() += [this](auto &&...args) {
         std::lock_guard<std::mutex> lock{_mutex};
         OnAdvertisementReceived(std::forward<decltype(args)>(args)...);
@@ -163,7 +168,11 @@ void Manager::OnBoundDeviceConnectionStateChanged(Bluetooth::DeviceState state)
     _deviceConnected = newDeviceConnected;
 
     if (doDisconnect) {
+        StopAacpSession();
         _stateMgr.Disconnect();
+    }
+    else if (newDeviceConnected) {
+        StartAacpSession();
     }
 
     LOG(Info, "The device we bound is updated. current: {}, new: {}", _deviceConnected,
@@ -177,6 +186,15 @@ void Manager::OnStateChanged(Details::StateManager::UpdateEvent updateEvent)
 
     newState.displayName =
         _deviceName.isEmpty() ? Helper::ToString(newState.model) : _deviceName.remove(" - Find My");
+
+    const auto aacpState = _aacpSession.GetState();
+    newState.aacpConnected = aacpState.connected && aacpState.handshakeComplete;
+    if (aacpState.listeningMode.has_value()) {
+        newState.listeningMode = aacpState.listeningMode;
+    }
+    if (aacpState.conversationalAwareness.has_value()) {
+        newState.conversationalAwareness = aacpState.conversationalAwareness;
+    }
 
     emit StateUpdated(newState);
 
@@ -267,6 +285,73 @@ void Manager::OnAdvWatcherStateChanged(
     default:
         FatalError("Unhandled adv watcher state: '{}'", Helper::ToUnderlying(state));
     }
+}
+
+void Manager::OnAacpEnabledChanged(bool enabled)
+{
+    std::lock_guard<std::mutex> lock{_mutex};
+    _aacpEnabled = enabled;
+    if (!_aacpEnabled) {
+        StopAacpSession();
+    }
+    else if (_deviceConnected) {
+        StartAacpSession();
+    }
+}
+
+bool Manager::SetListeningMode(Aap::ListeningMode mode)
+{
+    return _aacpSession.SetListeningMode(mode);
+}
+
+bool Manager::SetConversationalAwareness(bool enabled)
+{
+    return _aacpSession.SetConversationalAwareness(enabled);
+}
+
+void Manager::OnAacpStateChanged(const Aacp::SessionState &sessionState)
+{
+    std::lock_guard<std::mutex> lock{_mutex};
+
+    auto currentState = _stateMgr.GetCurrentState();
+    if (!currentState.has_value()) {
+        return;
+    }
+
+    Details::StateManager::UpdateEvent updateEvent;
+    updateEvent.oldState = currentState;
+    updateEvent.newState = currentState.value();
+    updateEvent.newState.aacpConnected = sessionState.connected && sessionState.handshakeComplete;
+    if (sessionState.listeningMode.has_value()) {
+        updateEvent.newState.listeningMode = sessionState.listeningMode;
+    }
+    if (sessionState.conversationalAwareness.has_value()) {
+        updateEvent.newState.conversationalAwareness = sessionState.conversationalAwareness;
+    }
+
+    OnStateChanged(std::move(updateEvent));
+}
+
+void Manager::StartAacpSession()
+{
+    if (!_aacpEnabled || !_boundDevice.has_value()) {
+        return;
+    }
+
+    if (!_aacpSession.IsAvailable()) {
+        LOG(Info, "AACP transport unavailable; continuing with BLE-only mode.");
+        return;
+    }
+
+    if (_aacpSession.Connect(_boundDevice->GetAddress())) {
+        LOG(Info, "AACP session started.");
+        _aacpSession.PumpOnce();
+    }
+}
+
+void Manager::StopAacpSession()
+{
+    _aacpSession.Disconnect();
 }
 
 std::vector<Bluetooth::Device> GetDevices()

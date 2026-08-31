@@ -49,6 +49,7 @@ public:
     virtual void OnDeviceAddressChanged(uint64_t address) = 0;
     virtual void OnTrayIconBatteryChanged(TrayIconBatteryBehavior behavior) = 0;
     virtual void OnTaskbarBatteryChanged(TaskbarStatusBehavior behavior) = 0;
+    virtual void OnAacpEnabledChanged(bool enable) = 0;
 };
 
 void SetApplyObserver(ApplyObserver *observer);
@@ -77,7 +78,8 @@ void SetRepository(std::unique_ptr<Repository> repository);
     callback(TrayIconBatteryBehavior, tray_icon_battery, {TrayIconBatteryBehavior::Disable},       \
         Impl::OnApply(&OnApply_tray_icon_battery))                                                 \
     callback(TaskbarStatusBehavior, battery_on_taskbar, {TaskbarStatusBehavior::Disable},          \
-        Impl::OnApply(&OnApply_battery_on_taskbar))
+        Impl::OnApply(&OnApply_battery_on_taskbar))                                                 \
+    callback(bool, aacp_enabled, {true}, Impl::OnApply(&OnApply_aacp_enabled))
 // clang-format on
 
 struct Fields {
@@ -239,6 +241,7 @@ void OnApply_rssi_min(const Fields &newFields);
 void OnApply_device_address(const Fields &newFields);
 void OnApply_tray_icon_battery(const Fields &newFields);
 void OnApply_battery_on_taskbar(const Fields &newFields);
+void OnApply_aacp_enabled(const Fields &newFields);
 
 struct MetaFields {
 #define DECLARE_META_FIELD(type, name, dft, ...)                                                   \

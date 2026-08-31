@@ -28,6 +28,8 @@
 
 ## ✨ Features
 * 🔋 Battery information display.
+* 🎧 Noise control modes (Off / ANC / Transparency / Adaptive) via AACP.
+* 💬 Conversational awareness toggle.
 * 👂 Automatic ear detection.
 * 🚀 Low audio latency mode.
 * 🌈 Beautiful animation.  
@@ -54,5 +56,6 @@ See the [Build Instructions](/Docs/Build.md).
 
 ## 🍺 Credits
 * [OpenPods](https://github.com/adolfintel/OpenPods)
+* [LibrePods](https://github.com/kavishdevar/librepods)
 * [Discontinued Privacy: Personal Data Leaks in Apple Bluetooth-Low-Energy Continuity Protocols](https://hal.inria.fr/hal-02394619/document)
 * [MagicPods](https://magicpods.app/)
