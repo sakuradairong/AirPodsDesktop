@@ -14,7 +14,7 @@
 #include "Source/Core/Aacp/AacpTransport_abstract.h"
 #include "Source/Core/Aap/AapPackets.h"
 
-class FakeAacpTransport final : public Core::Aacp::Transport
+class FakeAacpTransport : public Core::Aacp::Transport
 {
 public:
     bool connectResult{true};
@@ -134,8 +134,13 @@ public:
 
     void EnqueueResponse(std::vector<uint8_t> packet)
     {
+        EnqueueResponseForGeneration(_connectionGeneration, std::move(packet));
+    }
+
+    void EnqueueResponseForGeneration(uint64_t generation, std::vector<uint8_t> packet)
+    {
         std::lock_guard lock{_mutex};
-        _responses.push_back(QueuedResponse{_connectionGeneration, std::move(packet)});
+        _responses.push_back(QueuedResponse{generation, std::move(packet)});
         _cv.notify_all();
     }
 
