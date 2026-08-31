@@ -24,7 +24,9 @@ public:
 
         if (bluetoothAddress == blockedConnectAddress && !_connectGateOpen && !_connectAborted) {
             std::unique_lock lock{_connectMutex};
-            if (bluetoothAddress == blockedConnectAddress && !_connectGateOpen && !_connectAborted) {
+            if (bluetoothAddress == blockedConnectAddress && !_connectGateOpen &&
+                !_connectAborted)
+            {
                 _connectInProgress = true;
                 if (onConnectBlocked) {
                     onConnectBlocked();

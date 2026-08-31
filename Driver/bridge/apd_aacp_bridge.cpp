@@ -52,6 +52,7 @@ struct ReceiveOperation {
     std::atomic<ReceiveCancelReason> cancelReason{ReceiveCancelReason::None};
     std::atomic<bool> pending{false};
     std::atomic<ReceivePhase> phase{ReceivePhase::Created};
+    std::atomic<bool> cancelIoSubmitted{false};
     ReceiveOutcome outcome{ReceiveOutcome::Error};
     DWORD completedBytes{0};
 };
@@ -120,6 +121,16 @@ void StoreCancelReason(ReceiveOperation &operation, ReceiveCancelReason reason)
     }
 }
 
+void SubmitCancelIo(ReceiveOperation &operation)
+{
+    if (operation.cancelIoSubmitted.exchange(true)) {
+        return;
+    }
+    if (operation.asyncHandle != INVALID_HANDLE_VALUE) {
+        GetPort().cancelIoEx(operation.asyncHandle, &operation.overlapped);
+    }
+}
+
 void NotifyDrainWaiters()
 {
     g_state.drainCv.notify_all();
@@ -176,23 +187,29 @@ OwnerDrainResult DrainReceiveOperationOwner(
 
     operation.phase.store(ReceivePhase::Finalizing);
     const uint32_t currentEpoch = g_state.connectionEpoch.load(std::memory_order_acquire);
+    const auto finalizeOutcome = [&](ReceiveOutcome outcome) -> ReceiveOutcome {
+        if (forceErrorAfterDrain) {
+            return ReceiveOutcome::Error;
+        }
+        if (operation.connectionEpoch != currentEpoch) {
+            return ReceiveOutcome::RemoteDisconnect;
+        }
+        return outcome;
+    };
 
     if (!operation.pending.load()) {
         ReceiveOutcome outcome = ReceiveOutcome::Error;
         if (operation.completedBytes > 0) {
-            outcome = operation.connectionEpoch == currentEpoch ? ReceiveOutcome::Data
-                                                                : ReceiveOutcome::RemoteDisconnect;
+            outcome = ReceiveOutcome::Data;
         }
-        if (forceErrorAfterDrain) {
-            outcome = ReceiveOutcome::Error;
-        }
+        outcome = finalizeOutcome(outcome);
         operation.outcome = outcome;
         operation.phase.store(ReceivePhase::Finished);
         return {outcome, operation.completedBytes};
     }
 
     if (cancellationRequested && operation.asyncHandle != INVALID_HANDLE_VALUE) {
-        GetPort().cancelIoEx(operation.asyncHandle, &operation.overlapped);
+        SubmitCancelIo(operation);
     }
 
     DWORD bytesTransferred = 0;
@@ -203,12 +220,9 @@ OwnerDrainResult DrainReceiveOperationOwner(
         operation.completedBytes = bytesTransferred;
         ReceiveOutcome outcome = ReceiveOutcome::Error;
         if (bytesTransferred > 0) {
-            outcome = operation.connectionEpoch == currentEpoch ? ReceiveOutcome::Data
-                                                                  : ReceiveOutcome::RemoteDisconnect;
+            outcome = ReceiveOutcome::Data;
         }
-        if (forceErrorAfterDrain) {
-            outcome = ReceiveOutcome::Error;
-        }
+        outcome = finalizeOutcome(outcome);
         operation.outcome = outcome;
         operation.phase.store(ReceivePhase::Finished);
         return {outcome, bytesTransferred};
@@ -223,9 +237,7 @@ OwnerDrainResult DrainReceiveOperationOwner(
     else if (error == ERROR_DEVICE_NOT_CONNECTED) {
         outcome = ReceiveOutcome::RemoteDisconnect;
     }
-    if (forceErrorAfterDrain) {
-        outcome = ReceiveOutcome::Error;
-    }
+    outcome = finalizeOutcome(outcome);
     operation.outcome = outcome;
     operation.phase.store(ReceivePhase::Finished);
     return {outcome, 0};
@@ -272,7 +284,6 @@ StartReceiveResult BeginReceiveOperation(const std::shared_ptr<ReceiveOperation>
 void RequestCancelOnActiveReceive(ReceiveCancelReason reason)
 {
     std::shared_ptr<ReceiveOperation> operation;
-    HANDLE asyncHandle = INVALID_HANDLE_VALUE;
     {
         std::lock_guard lock{g_state.stateMutex};
         operation = g_state.activeReceive;
@@ -280,11 +291,10 @@ void RequestCancelOnActiveReceive(ReceiveCancelReason reason)
             return;
         }
         StoreCancelReason(*operation, reason);
-        asyncHandle = operation->asyncHandle;
     }
 
-    if (operation->pending.load() && asyncHandle != INVALID_HANDLE_VALUE) {
-        GetPort().cancelIoEx(asyncHandle, &operation->overlapped);
+    if (operation->pending.load()) {
+        SubmitCancelIo(*operation);
     }
 }
 
@@ -361,16 +371,18 @@ bool OpenDriverDeviceLocked()
 
     g_state.devicePath = paths.front();
     g_state.syncHandle = GetPort().createFileW(
-        g_state.devicePath.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        g_state.devicePath.c_str(), GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+        nullptr);
     if (g_state.syncHandle == INVALID_HANDLE_VALUE) {
         g_state.devicePath.clear();
         return false;
     }
 
     g_state.asyncHandle = GetPort().createFileW(
-        g_state.devicePath.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-        nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+        g_state.devicePath.c_str(), GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED,
+        nullptr);
     if (g_state.asyncHandle == INVALID_HANDLE_VALUE) {
         CloseDriverHandlesLocked();
         return false;
@@ -435,8 +447,20 @@ int ReceiveViaDriver(uint8_t *buffer, std::size_t *inOutLength, uint32_t timeout
         return finish(DrainReceiveOperationOwner(*operation, true, false));
     }
 
+    const auto cancelPollDeadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+    while (operation->cancelReason.load() == ReceiveCancelReason::None &&
+           std::chrono::steady_clock::now() < cancelPollDeadline)
+    {
+        GetPort().sleep(1);
+    }
+    if (operation->cancelReason.load() != ReceiveCancelReason::None) {
+        return finish(DrainReceiveOperationOwner(*operation, true, false));
+    }
+
     const DWORD waitResult = GetPort().waitForSingleObject(operation->event, timeoutMs);
-    bool cancellationRequested = false;
+    bool cancellationRequested =
+        operation->cancelReason.load() != ReceiveCancelReason::None;
     bool forceErrorAfterDrain = false;
     if (waitResult == WAIT_TIMEOUT) {
         StoreCancelReason(*operation, ReceiveCancelReason::InternalTimeout);
@@ -448,7 +472,8 @@ int ReceiveViaDriver(uint8_t *buffer, std::size_t *inOutLength, uint32_t timeout
         forceErrorAfterDrain = true;
     }
 
-    return finish(DrainReceiveOperationOwner(*operation, cancellationRequested, forceErrorAfterDrain));
+    return finish(DrainReceiveOperationOwner(
+        *operation, cancellationRequested, forceErrorAfterDrain));
 }
 
 void ResetLoopbackSessionLocked()
@@ -568,6 +593,11 @@ extern "C" APD_AACP_API void ApdAacp_ResetBridgeTestStateForTesting()
         g_state.activeReceive.reset();
         CloseDriverHandlesLocked();
     }
+}
+
+extern "C" APD_AACP_API uint32_t ApdAacp_GetConnectionEpochForTesting()
+{
+    return g_state.connectionEpoch.load(std::memory_order_acquire);
 }
 #endif
 

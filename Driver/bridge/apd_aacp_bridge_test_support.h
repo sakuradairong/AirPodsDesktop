@@ -18,6 +18,7 @@ APD_AACP_API void ApdAacp_SetInterfacePathsForTesting(
 APD_AACP_API void ApdAacp_SetLoopbackReceiveDelayForTesting(uint32_t delayMs);
 APD_AACP_API void ApdAacp_ClearInterfacePathsForTesting();
 APD_AACP_API void ApdAacp_ResetBridgeTestStateForTesting();
+APD_AACP_API uint32_t ApdAacp_GetConnectionEpochForTesting();
 
 } // extern "C"
 
