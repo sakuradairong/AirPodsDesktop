@@ -364,7 +364,7 @@ You need to pair your AirPods in Windows Bluetooth Settings first.</source>
     </message>
     <message>
         <source>Enable AACP driver control (Experimental)</source>
-        <translation type="unfinished"></translation>
+        <translation>启用 AACP 驱动控制（实验性）</translation>
     </message>
 </context>
 </TS>

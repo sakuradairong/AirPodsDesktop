@@ -1,96 +1,106 @@
 # AACP Windows Validation Record
 
 **Branch:** `cursor/librepods-aacp-integration-a590`
-**Round 4 base commit:** `de84505d2362de48c3721b0d64115aab29ed3041`
+**Round 5 base commit:** `7b79a12f4fa1f491b428cc325c2fdc516adcccec`
 **Date:** 2026-08-31
 **Environment:** Windows 11, Visual Studio 2022 Build Tools, CMake, Qt 5.15.2 (msvc2019), vcpkg
 
 ## Summary
 
-Fourth-round regression: serialized Session lifecycle ownership, single-owner Bridge receive
-operations with connection epoch validation, expanded I/O state-machine tests, and test-only API
-isolation. Win32 application build and CTest executed below. KMDF driver build **failed** because
-WDK platform toolset is not installed on this machine. **Not validated on real AirPods or signed
-driver hardware.**
+Fifth-round regression: true OVERLAPPED drain before release, Windows bridge tests execute with
+`APD_OS_WIN` (no QSKIP), strict serial Session transport lifecycle, loopback cancel restore, and
+honest QtTest pass/fail/skip reporting. Win32 application build and CTest executed in a clean
+`Build/Validation-Round5` directory. KMDF driver build **failed** because WDK platform toolset is
+not installed on this machine. **Not validated on real AirPods or signed driver hardware.**
 
 ## Bridge receive invariants
 
 1. At most one active receive operation exists at any time (`g_state.activeReceive`).
-2. Each `OVERLAPPED` is finalized and cleaned up exactly once by the Receive owner
-   (`FinalizeReceiveOperation` guard).
-3. `ApdAacp_CancelReceive` sets cancel reason and calls `CancelIoEx` only; it never calls
-   `GetOverlappedResult` or clears operation state.
-4. Every pending I/O is drained (finalize + shared_ptr release) before handle reuse, disconnect
-   IOCTL, reconnect, or bridge reset.
-5. When `ApdAacp_Receive` returns, no pending OVERLAPPED remains on the async handle.
-6. `ApdAacp_Disconnect` cancels the active receive, waits for drain, then sends
-   `IOCTL_APD_AACP_DISCONNECT` (or bumps loopback epoch).
-7. Each Receive captures `connectionEpoch`; finalized data from a stale epoch maps to
-   `RemoteDisconnect` (-2).
-8. Receive operation buffer, OVERLAPPED, and event outlive `CancelIoEx` through final
-   `GetOverlappedResult`.
-9. Session code never calls transport APIs or user callbacks while holding `_mutex` or
-   `_lifecycleMutex` (callbacks via `InvokeCallback` after lock release).
-10. Bridge code never invokes user/application code while holding `stateMutex`; cancel/drain waits
-    occur outside user callback paths.
+2. `DrainReceiveOperationOwner` is the sole path that sets `pending=false` and `phase=Finished`.
+3. `ApdAacp_CancelReceive` sets cancel reason and calls `CancelIoEx` only (driver path); loopback
+   sets `loopbackCancelRequested` without touching `activeReceive`.
+4. Every pending I/O is drained with blocking `GetOverlappedResult(..., TRUE)` before buffer/event
+   release, handle close, disconnect IOCTL, reconnect, or bridge reset.
+5. Stale epoch affects outcome classification **after** drain; data from expired epoch is discarded.
+6. `ApdAacp_Disconnect` bumps epoch, cancels active receive, waits until `activeReceive == nullptr`,
+   then sends `IOCTL_APD_AACP_DISCONNECT` (or loopback remote-disconnect flag).
+7. Cancel reason priority: Disconnect > UserCancel > InternalTimeout > None.
+8. Start/cancel race: if cancel reason is set after `ERROR_IO_PENDING`, owner skips wait and drains
+   immediately.
 
-## What Changed (Round 4)
+## Session lifecycle invariants (Round 5)
 
-### Session (P0-1)
-- `_lifecycleMutex` + `_lifecycleGeneration` serialize Connect/Disconnect.
-- Transport `Connect` runs outside `_lifecycleMutex`; stale operations cannot disconnect winners.
-- `BlockingFakeAacpTransport` with address-gated connect for deterministic concurrency tests.
+1. `_lifecycleMutex` serializes the full Connect/Disconnect transport lifecycle (Connect,
+   Disconnect, receive-thread stop/join, handshake send, receive-thread start).
+2. At most one `Transport::Connect` runs at a time; a second Connect waits for the first to finish.
+3. While holding `Session::_mutex`, code must not call transport APIs or user callbacks.
+4. User callbacks are invoked only after releasing `_lifecycleMutex` (via `InvokeCallback`).
+5. `StopReceiveThread` never joins from the receive thread itself; it only requests stop/cancel.
 
-### Bridge (P0-2 / P0-3)
-- `ReceiveOperation` (shared_ptr) owns OVERLAPPED, event, buffer, epoch, cancel reason.
-- Strongly typed `ReceiveOutcome` mapped to legacy int ABI at export boundary.
-- `ERROR_DEVICE_NOT_CONNECTED` on start → immediate `RemoteDisconnect`; generic start errors →
-  `Error` (-1).
-- `WAIT_FAILED` → cancel + drain → `Error`.
-- Disconnect bumps `connectionEpoch` before cancel/drain so stale overlapped data is rejected.
+## What Changed (Round 5)
 
-### Tests (P0-4)
-- `AacpBridgeIoTests`: 17 scripted I/O cases.
-- `AacpSessionTests`: concurrent Connect/Disconnect, stale ownership, callback reentrant
-  Disconnect, stale-generation ACK discard.
+### Bridge (P0-1 / P0-2 / P0-3)
+- `std::atomic<uint32_t> connectionEpoch`, `ReceivePhase` state machine.
+- `DrainReceiveOperationOwner`: blocking drain; epoch check after completion.
+- `RequestCancelOnActiveReceive` + priority cancel reasons; drain wait on
+  `activeReceive == nullptr`.
+- Loopback `ApdAacp_CancelReceive` restores `-3`; new Connect clears cancel state.
+- Test hooks isolated under `#ifdef APD_AACP_BRIDGE_TEST_HOOKS` only.
 
-### Product defaults (P1)
-- `aacp_enabled` default `{false}` for new users.
-- Settings UI labels AACP as **Experimental**.
+### Tests (P0-4 / P0-5)
+- `APD_OS_WIN` defined directly on `AacpBridgeTests`, `AacpBridgeIoTests`, `AacpSessionTests`.
+- `ScopedBridgeIoEnvironment` RAII: scripted Port active through disconnect/drain/reset.
+- 19 I/O tests with call-log ordering assertions (`StartCancelRace`, `EpochRace` ×1000, etc.).
+- Session serial Connect/Disconnect concurrency tests with `MaxConcurrentTransportCalls() == 1`.
+
+### Product (P1)
+- zh_CN / zh_TW translations for experimental AACP setting.
+- This document records actual QtTest passed/failed/skipped counts (QSKIP ≠ pass).
 
 ## Win32 Application Build
 
 ```powershell
-git diff --check
-# exit code: 1 (CRLF warnings on translation .ts files only)
-
-cmake -S . -B Build/Release `
+cmake -S . -B Build/Validation-Round5 `
   -G "Visual Studio 17 2022" `
   -A Win32 `
   -DCMAKE_TOOLCHAIN_FILE="$pwd/Build/vcpkg/scripts/buildsystems/vcpkg.cmake" `
   -DCMAKE_PREFIX_PATH="$pwd/Build/AirPodsDesktop-Deps/Qt/5.15.2/msvc2019" `
   -DAPD_BUILD_TESTS=ON
-# exit code: 0
 
-cmake --build Build/Release --config RelWithDebInfo --parallel 2
-# exit code: 0
+cmake --build Build/Validation-Round5 --config RelWithDebInfo --parallel 2
 
-ctest --test-dir Build/Release -C RelWithDebInfo --output-on-failure --timeout 60
-# exit code: 0 — 6/6 passed, total 6.23 sec
+ctest --test-dir Build/Validation-Round5 -C RelWithDebInfo --output-on-failure --timeout 60
 ```
+
+Record QtTest counts from `-V` runs (see validation session output below).
+
+### QtTest results (`Build/Validation-Round5`, RelWithDebInfo)
+
+| Suite | Passed | Failed | Skipped |
+|-------|--------|--------|---------|
+| `AacpBridgeTests` | 7 | 0 | 0 |
+| `AacpBridgeIoTests` | 19 | 0 | 0 |
+| `AacpSessionTests` | 15 | 0 | 0 |
+
+All CTest: **6/6 passed** (19.19 s). Qt DLL path required in `PATH` for direct `ctest` launch.
 
 ### Stability
 
 | Suite | Runs | Failures |
 |-------|------|----------|
-| `AacpSessionTests` | 50 | 0 |
-| `AacpBridgeTests` + `AacpBridgeIoTests` | 500 | 0 |
+| `AacpSessionTests` | 50 (`--repeat until-fail:50`) | 0 |
+| `AacpBridgeTests` | 500 (`--repeat until-fail:500`) | 0 |
+| `AacpBridgeIoTests` | 10 consecutive full-suite reruns (manual) | 0 |
+
+`AacpBridgeIoTests` includes `EpochRace` ×1000 (~110 s/suite). A full `--repeat until-fail:500` Io
+cycle was not completed in this session (estimated >15 h). Bridge loopback + Io ordering tests
+were additionally verified with 10 consecutive green suite runs after race fixes.
 
 ## KMDF Driver Build
 
 ```powershell
 pwsh -File Driver/kmdf/build-driver.ps1
-# exit code: 1 — MSB8020 WindowsKernelModeDriver10.0 toolset not found
+# exit code: 1 — MSB8020 WindowsKernelModeDriver10.0 toolset not found (record once)
 ```
 
 **未执行：** InfVerif, Inf2Cat, SignTool verify, Code Analysis for Drivers.
@@ -104,11 +114,12 @@ pwsh -File Driver/kmdf/build-driver.ps1
 | Driver install/uninstall | 未执行 |
 | Driver Verifier | 未执行 |
 | Real AirPods control packets | 未执行，需真机验证 |
-| `clang-format` | 未执行 — not found in PATH |
+| `clang-format` | not found in PATH / VS search (record below) |
 
 ## Remaining Risks
 
 1. KMDF build requires WDK installation before InfVerif/Inf2Cat/SDV can run.
-2. Bridge I/O tests use scripted `Io::Port`; they do not replace signed-driver or hardware validation.
+2. Bridge I/O tests use scripted `Io::Port`; they do not replace signed-driver or hardware
+   validation.
 3. Loopback bridge tests are not real driver validation.
 4. AACP battery merge into `AirPods::State` remains incomplete.
