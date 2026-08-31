@@ -48,7 +48,7 @@ DEFINE_GUID(
     0x72,
     0x2a);
 
-#define APD_AACP_ABI_VERSION 1
+#define APD_AACP_ABI_VERSION 2
 #define APD_AACP_PSM ((USHORT)0x1001)
 #define APD_AACP_MAX_PACKET_SIZE 512
 
@@ -75,10 +75,10 @@ typedef enum _APD_AACP_CONNECTION_STATE {
 typedef struct _APD_AACP_STATUS {
     ULONG AbiVersion;
     ULONG StructureSize;
-    ULONG Capabilities;
     ULONGLONG RemoteAddress;
     ULONG ConnectionState;
-    ULONG LastError;
+    // Monotonic counter incremented on each successful connect. Wraps at ULONG_MAX;
+    // compare for equality only within the same connection epoch.
     ULONG SessionGeneration;
 } APD_AACP_STATUS, *PAPD_AACP_STATUS;
 

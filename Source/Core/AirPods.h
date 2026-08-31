@@ -31,7 +31,6 @@
 
 #include "Aap/ListeningMode.h"
 #include "Aap/AapCapabilities.h"
-#include "Aap/AapCapabilities.h"
 #include "Bluetooth.h"
 #include "Aacp/AacpSession.h"
 #include "AppleCP.h"
@@ -187,11 +186,6 @@ public:
 
     bool SetListeningMode(Aap::ListeningMode mode);
     bool SetConversationalAwareness(bool enabled);
-
-#if defined(APD_BUILD_TESTS)
-    void DeliverAacpStateForTesting(const Aacp::SessionState &sessionState, uint64_t generation);
-    void SetActiveAacpGenerationForTesting(uint64_t generation);
-#endif
 
 private:
     std::mutex _mutex;

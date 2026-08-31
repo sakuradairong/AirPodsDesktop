@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <utility>
 
+#include "AirPodsAacpMerge.h"
 #include "GlobalMedia.h"
 #include "../Error.h"
 #include "../Helper.h"
@@ -325,38 +326,28 @@ bool Manager::SetConversationalAwareness(bool enabled)
     return _aacpSession.SetConversationalAwareness(enabled);
 }
 
-#if defined(APD_BUILD_TESTS)
-void Manager::DeliverAacpStateForTesting(
-    const Aacp::SessionState &sessionState, uint64_t generation)
-{
-    OnAacpStateChanged(sessionState, generation);
-}
-
-void Manager::SetActiveAacpGenerationForTesting(uint64_t generation)
-{
-    _activeAacpGeneration = generation;
-}
-#endif
-
 void Manager::OnAacpStateChanged(const Aacp::SessionState &sessionState, uint64_t generation)
 {
-    std::lock_guard<std::mutex> lock{_mutex};
-
-    if (generation != _activeAacpGeneration) {
-        LOG(Info, "Ignore stale AACP callback for generation {}", generation);
-        return;
+    std::optional<State> currentState;
+    uint64_t activeGeneration = 0;
+    {
+        std::lock_guard<std::mutex> lock{_mutex};
+        activeGeneration = _activeAacpGeneration;
+        currentState = _stateMgr.GetCurrentState();
     }
 
-    auto currentState = _stateMgr.GetCurrentState();
-    if (!currentState.has_value()) {
+    const auto decision =
+        DecideAacpStateMerge(currentState, activeGeneration, generation, sessionState);
+    if (decision.ignored || !decision.mergedState.has_value()) {
+        if (decision.ignored && generation != activeGeneration) {
+            LOG(Info, "Ignore stale AACP callback for generation {}", generation);
+        }
         return;
     }
 
     Details::StateManager::UpdateEvent updateEvent;
     updateEvent.oldState = currentState;
-    updateEvent.newState = currentState.value();
-    MergeAacpSessionState(updateEvent.newState, sessionState, generation);
-
+    updateEvent.newState = *decision.mergedState;
     OnStateChanged(std::move(updateEvent));
 }
 

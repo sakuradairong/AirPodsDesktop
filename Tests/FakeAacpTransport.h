@@ -7,6 +7,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -33,7 +34,10 @@ public:
             return false;
         }
         std::lock_guard lock{_mutex};
+        ++_connectionGeneration;
         _cancelRequested = false;
+        _remoteDisconnected = false;
+        _responses.clear();
         _connected = true;
         _address = bluetoothAddress;
         return true;
@@ -45,6 +49,7 @@ public:
         std::lock_guard lock{_mutex};
         _connected = false;
         _address = 0;
+        _responses.clear();
     }
 
     bool Send(std::span<const uint8_t> data) override
@@ -72,37 +77,52 @@ public:
     Core::Aacp::ReceiveResult Receive(std::vector<uint8_t> &buffer, uint32_t timeoutMs) override
     {
         std::unique_lock lock{_mutex};
+        if (_remoteDisconnected) {
+            _remoteDisconnected = false;
+            return Core::Aacp::ReceiveResult::RemoteDisconnect;
+        }
         if (!_connected) {
             return Core::Aacp::ReceiveResult::Error;
         }
 
-        if (!_responses.empty()) {
-            const auto packet = std::move(_responses.front());
-            _responses.pop_front();
-            buffer.assign(packet.begin(), packet.end());
+        if (auto response = TryDequeueCurrentResponseLocked()) {
+            buffer.assign(response->begin(), response->end());
             return Core::Aacp::ReceiveResult::Ok;
         }
 
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
-        while (_responses.empty() && !_cancelRequested) {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+        while (_connected && !_remoteDisconnected) {
+            if (auto response = TryDequeueCurrentResponseLocked()) {
+                buffer.assign(response->begin(), response->end());
+                return Core::Aacp::ReceiveResult::Ok;
+            }
+            if (_cancelRequested) {
+                _cancelRequested = false;
+                return Core::Aacp::ReceiveResult::Cancelled;
+            }
             if (_cv.wait_until(lock, deadline) == std::cv_status::timeout) {
+                if (_remoteDisconnected) {
+                    _remoteDisconnected = false;
+                    return Core::Aacp::ReceiveResult::RemoteDisconnect;
+                }
+                if (_cancelRequested) {
+                    _cancelRequested = false;
+                    return Core::Aacp::ReceiveResult::Cancelled;
+                }
                 return Core::Aacp::ReceiveResult::Timeout;
             }
         }
 
-        if (!_responses.empty()) {
-            const auto packet = std::move(_responses.front());
-            _responses.pop_front();
-            buffer.assign(packet.begin(), packet.end());
-            return Core::Aacp::ReceiveResult::Ok;
+        if (_remoteDisconnected) {
+            _remoteDisconnected = false;
+            return Core::Aacp::ReceiveResult::RemoteDisconnect;
         }
-
         if (_cancelRequested) {
             _cancelRequested = false;
             return Core::Aacp::ReceiveResult::Cancelled;
         }
-
-        return Core::Aacp::ReceiveResult::Timeout;
+        return Core::Aacp::ReceiveResult::Error;
     }
 
     void CancelReceive() override
@@ -115,7 +135,7 @@ public:
     void EnqueueResponse(std::vector<uint8_t> packet)
     {
         std::lock_guard lock{_mutex};
-        _responses.push_back(std::move(packet));
+        _responses.push_back(QueuedResponse{_connectionGeneration, std::move(packet)});
         _cv.notify_all();
     }
 
@@ -123,13 +143,32 @@ public:
     {
         std::lock_guard lock{_mutex};
         _connected = false;
+        _remoteDisconnected = true;
         _cv.notify_all();
+    }
+
+    uint64_t ConnectionGeneration() const
+    {
+        std::lock_guard lock{_mutex};
+        return _connectionGeneration;
+    }
+
+    bool IsConnected() const
+    {
+        std::lock_guard lock{_mutex};
+        return _connected;
     }
 
     std::size_t SentPacketCount() const
     {
         std::lock_guard lock{_mutex};
         return _sentPackets.size();
+    }
+
+    std::vector<std::vector<uint8_t>> SentPacketSnapshot() const
+    {
+        std::lock_guard lock{_mutex};
+        return _sentPackets;
     }
 
     void ClearSentPackets()
@@ -139,13 +178,33 @@ public:
     }
 
 private:
+    struct QueuedResponse {
+        uint64_t generation{0};
+        std::vector<uint8_t> packet;
+    };
+
     mutable std::mutex _mutex;
     std::condition_variable _cv;
     bool _connected{false};
     bool _cancelRequested{false};
+    bool _remoteDisconnected{false};
     uint64_t _address{0};
-    std::deque<std::vector<uint8_t>> _responses;
+    uint64_t _connectionGeneration{0};
+    std::deque<QueuedResponse> _responses;
     std::vector<std::vector<uint8_t>> _sentPackets;
+
+    std::optional<std::vector<uint8_t>> TryDequeueCurrentResponseLocked()
+    {
+        while (!_responses.empty()) {
+            auto queued = std::move(_responses.front());
+            _responses.pop_front();
+            if (queued.generation != _connectionGeneration) {
+                continue;
+            }
+            return std::move(queued.packet);
+        }
+        return std::nullopt;
+    }
 
     void MaybeAutoRespond(const std::vector<uint8_t> &packet)
     {
