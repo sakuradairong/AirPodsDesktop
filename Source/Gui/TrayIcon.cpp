@@ -401,10 +401,24 @@ void TrayIcon::OnConversationalAwarenessTriggered()
 
 void TrayIcon::UpdateListeningModeMenu(const Core::AirPods::State &state)
 {
-    const bool supportsListeningMode = Core::Aap::SupportsListeningMode(state.model);
-    const bool enabled = supportsListeningMode && state.aacpConnected;
+    const auto &caps = state.aacpCapabilities;
+    const bool enabled = caps.supportsNoiseControl && state.aacpConnected;
     _listeningModeMenu->setEnabled(enabled);
-    _actionConversationalAwareness->setEnabled(enabled);
+    _actionConversationalAwareness->setEnabled(
+        caps.supportsConversationalAwareness && state.aacpConnected);
+    _actionConversationalAwareness->setVisible(caps.supportsConversationalAwareness);
+
+    for (auto *action : _listeningModeGroup->actions()) {
+        const auto mode = static_cast<Core::Aap::ListeningMode>(action->data().toInt());
+        bool visible = true;
+        if (mode == Core::Aap::ListeningMode::Adaptive) {
+            visible = caps.supportsAdaptive;
+        }
+        else if (mode == Core::Aap::ListeningMode::Off) {
+            visible = caps.supportsOffMode;
+        }
+        action->setVisible(visible);
+    }
 
     if (state.conversationalAwareness.has_value()) {
         _actionConversationalAwareness->blockSignals(true);

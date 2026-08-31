@@ -23,6 +23,7 @@
 #include <QFontMetrics>
 #include <QPainter>
 #include <QMessageBox>
+#include <QHBoxLayout>
 
 #include <Config.h>
 #include "../Helper.h"
@@ -241,6 +242,35 @@ MainWindow::MainWindow(QWidget *parent) : QDialog{parent}
     _ui.layoutCase->addWidget(_caseBattery);
     _ui.layoutClose->addWidget(_closeButton);
 
+    _aacpControls->setGeometry(40, 255, 241, 28);
+    auto *aacpLayout = new QHBoxLayout{_aacpControls};
+    aacpLayout->setContentsMargins(0, 0, 0, 0);
+    aacpLayout->addWidget(_listeningModeCombo, 1);
+    aacpLayout->addWidget(_caCheckbox);
+    _listeningModeCombo->addItem(tr("Off"), static_cast<int>(Core::Aap::ListeningMode::Off));
+    _listeningModeCombo->addItem(
+        tr("Noise Cancellation"), static_cast<int>(Core::Aap::ListeningMode::NoiseCancellation));
+    _listeningModeCombo->addItem(
+        tr("Transparency"), static_cast<int>(Core::Aap::ListeningMode::Transparency));
+    _listeningModeCombo->addItem(
+        tr("Adaptive"), static_cast<int>(Core::Aap::ListeningMode::Adaptive));
+    _caCheckbox->setText(tr("CA"));
+    _aacpControls->hide();
+
+    connect(_listeningModeCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
+        if (_listeningModeCombo->signalsBlocked()) {
+            return;
+        }
+        emit ListeningModeRequested(
+            static_cast<Core::Aap::ListeningMode>(_listeningModeCombo->currentData().toInt()));
+    });
+    connect(_caCheckbox, &QCheckBox::toggled, this, [this](bool checked) {
+        if (_caCheckbox->signalsBlocked()) {
+            return;
+        }
+        emit ConversationalAwarenessToggled(checked);
+    });
+
     // For getting the correct initial height of `_videoWidget` later
     _ui.layoutAnimation->activate();
     _videoWidget->show();
@@ -261,7 +291,49 @@ void MainWindow::UpdateState(const Core::AirPods::State &state)
     LOG(Info, "MainWindow::UpdateState");
 
     _viewModel.UpdateState(state);
+    UpdateAacpControls(state);
     Repaint();
+}
+
+void MainWindow::UpdateAacpControls(const Core::AirPods::State &state)
+{
+    const auto &caps = state.aacpCapabilities;
+    const bool visible = caps.supportsNoiseControl && state.aacpConnected;
+    _aacpControls->setVisible(visible);
+    if (!visible) {
+        return;
+    }
+
+    for (int i = 0; i < _listeningModeCombo->count(); ++i) {
+        const auto mode =
+            static_cast<Core::Aap::ListeningMode>(_listeningModeCombo->itemData(i).toInt());
+        bool itemVisible = true;
+        if (mode == Core::Aap::ListeningMode::Adaptive) {
+            itemVisible = caps.supportsAdaptive;
+        }
+        else if (mode == Core::Aap::ListeningMode::Off) {
+            itemVisible = caps.supportsOffMode;
+        }
+        _listeningModeCombo->setItemData(i, itemVisible ? 1 : 0, Qt::UserRole - 1);
+    }
+
+    _caCheckbox->setVisible(caps.supportsConversationalAwareness);
+    _listeningModeCombo->setEnabled(true);
+
+    if (state.listeningMode.has_value()) {
+        const auto index = _listeningModeCombo->findData(static_cast<int>(*state.listeningMode));
+        if (index >= 0) {
+            _listeningModeCombo->blockSignals(true);
+            _listeningModeCombo->setCurrentIndex(index);
+            _listeningModeCombo->blockSignals(false);
+        }
+    }
+
+    if (state.conversationalAwareness.has_value()) {
+        _caCheckbox->blockSignals(true);
+        _caCheckbox->setChecked(*state.conversationalAwareness);
+        _caCheckbox->blockSignals(false);
+    }
 }
 
 void MainWindow::Available()

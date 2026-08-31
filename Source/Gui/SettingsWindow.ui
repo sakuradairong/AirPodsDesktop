@@ -237,6 +237,30 @@
         </widget>
        </item>
        <item row="4" column="0">
+        <layout class="QHBoxLayout" name="horizontalLayoutAacp">
+         <item>
+          <widget class="QCheckBox" name="cbAacpEnabled">
+           <property name="text">
+            <string>Enable AACP driver control</string>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <spacer name="horizontalSpacerAacp">
+           <property name="orientation">
+            <enum>Qt::Horizontal</enum>
+           </property>
+           <property name="sizeHint" stdset="0">
+            <size>
+             <width>40</width>
+             <height>20</height>
+            </size>
+           </property>
+          </spacer>
+         </item>
+        </layout>
+       </item>
+       <item row="5" column="0">
         <spacer name="verticalSpacer_2">
          <property name="orientation">
           <enum>Qt::Vertical</enum>

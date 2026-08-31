@@ -274,6 +274,12 @@ void ApdApplication::ConnectGuiComponents()
     connect(
         _trayIcon.get(), &Gui::TrayIcon::ConversationalAwarenessToggled, _airPodsManager.get(),
         &Core::AirPods::Manager::SetConversationalAwareness);
+    connect(
+        _mainWindow.get(), &Gui::MainWindow::ListeningModeRequested, _airPodsManager.get(),
+        &Core::AirPods::Manager::SetListeningMode);
+    connect(
+        _mainWindow.get(), &Gui::MainWindow::ConversationalAwarenessToggled, _airPodsManager.get(),
+        &Core::AirPods::Manager::SetConversationalAwareness);
 }
 
 int ApdApplication::Run()

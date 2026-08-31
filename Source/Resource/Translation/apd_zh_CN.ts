@@ -267,6 +267,10 @@ You need to pair your AirPods in Windows Bluetooth Settings first.</source>
         <translation>自动入耳检测</translation>
     </message>
     <message>
+        <source>Enable AACP driver control</source>
+        <translation>启用 AACP 驱动控制</translation>
+    </message>
+    <message>
         <source>Low audio latency</source>
         <translation>低音频延迟</translation>
     </message>

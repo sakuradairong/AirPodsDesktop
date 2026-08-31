@@ -271,6 +271,10 @@ Bitte verbinde deine AirPods zuerst in den Windows Bluetooth-Einstellungen.</tra
         <translation>Automatische Trageerkennung</translation>
     </message>
     <message>
+        <source>Enable AACP driver control</source>
+        <translation>AACP-Treibersteuerung aktivieren</translation>
+    </message>
+    <message>
         <source>Low audio latency</source>
         <translation>Niedrige Audio-Latenz</translation>
     </message>

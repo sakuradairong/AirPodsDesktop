@@ -28,6 +28,7 @@
 
 #include "../Core/AirPods.h"
 #include "../Core/Update.h"
+#include "../Helper.h"
 #include "Base.h"
 #include "SettingsWindow.h"
 
@@ -97,6 +98,18 @@ private:
 protected:
     SettingsWindow _settingsWindow;
 
-    UTILS_QT_REGISTER_LANGUAGECHANGE(QWidget, [this] { Repaint(); });
+    UTILS_QT_REGISTER_LANGUAGECHANGE(QWidget, [this] {
+        _listeningModeMenu->setTitle(tr("Listening Mode"));
+        _actionConversationalAwareness->setText(tr("Conversational Awareness"));
+        _actionSettings->setText(tr("Settings"));
+        _actionAbout->setText(tr("About"));
+        _actionQuit->setText(tr("Quit"));
+        _actionNewVersion->setText(tr("New version available!"));
+        for (auto *action : _listeningModeGroup->actions()) {
+            const auto mode = static_cast<Core::Aap::ListeningMode>(action->data().toInt());
+            action->setText(Helper::ToString(mode));
+        }
+        Repaint();
+    });
 };
 } // namespace Gui
