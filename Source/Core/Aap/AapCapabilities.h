@@ -12,20 +12,28 @@
 
 namespace Core::Aap {
 
-struct DeviceCapabilities {
+struct AacpCapabilities {
     bool supportsNoiseControl{false};
     bool supportsAdaptive{false};
     bool supportsConversationalAwareness{false};
     bool supportsOffMode{false};
     bool supportsOneBudAnc{false};
+
+    bool operator==(const AacpCapabilities &rhs) const = default;
 };
 
-inline DeviceCapabilities GetDeviceCapabilities(Core::AirPods::Model model)
+inline AacpCapabilities GetDeviceCapabilities(Core::AirPods::Model model)
 {
-    DeviceCapabilities caps;
+    AacpCapabilities caps;
 
     switch (model) {
     case Core::AirPods::Model::AirPods_Pro:
+        caps.supportsNoiseControl = true;
+        caps.supportsAdaptive = false;
+        caps.supportsConversationalAwareness = false;
+        caps.supportsOffMode = true;
+        caps.supportsOneBudAnc = true;
+        break;
     case Core::AirPods::Model::AirPods_Pro_2:
     case Core::AirPods::Model::AirPods_Pro_2_USB_C:
     case Core::AirPods::Model::AirPods_Pro_3:
@@ -47,7 +55,7 @@ inline DeviceCapabilities GetDeviceCapabilities(Core::AirPods::Model model)
         caps.supportsAdaptive = false;
         caps.supportsConversationalAwareness = false;
         caps.supportsOffMode = true;
-        caps.supportsOneBudAnc = true;
+        caps.supportsOneBudAnc = false;
         break;
     default:
         break;

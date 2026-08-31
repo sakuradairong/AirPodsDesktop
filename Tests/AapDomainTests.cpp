@@ -23,7 +23,7 @@ private Q_SLOTS:
     void RejectsTruncatedControlPackets();
     void RejectsUnknownListeningModeValues();
     void RejectsOversizedControlPackets();
-    void ParsesBatteryNotifications12And22Bytes();
+    void ParsesBatteryNotifications12And17Bytes();
     void ParsesEarDetectionPacket();
     void RenameDoesNotSplitUtf8Codepoint();
 };
@@ -129,12 +129,11 @@ void AapDomainTests::RejectsOversizedControlPackets()
 {
     auto packet = Core::Aap::Packets::CreateControlCommand(0x0D, 0x02);
     packet.push_back(0x00);
-    const auto notification = Core::Aap::NotificationParser::Parse(packet);
-    QVERIFY(notification.has_value());
-    QCOMPARE(notification->kind, Core::Aap::NotificationKind::ListeningModeChanged);
+    QVERIFY(!Core::Aap::Packets::NoiseControl::ParseMode(packet).has_value());
+    QVERIFY(!Core::Aap::NotificationParser::Parse(packet).has_value());
 }
 
-void AapDomainTests::ParsesBatteryNotifications12And22Bytes()
+void AapDomainTests::ParsesBatteryNotifications12And17Bytes()
 {
     std::vector<uint8_t> packet12 = {0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x01,
                                      0x04, 0x01, 0x55, 0x02, 0x01};
@@ -142,12 +141,20 @@ void AapDomainTests::ParsesBatteryNotifications12And22Bytes()
     QVERIFY(notification12.has_value());
     QCOMPARE(notification12->batteries.size(), 1);
 
-    std::vector<uint8_t> packet22 = {0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x02,
+    std::vector<uint8_t> packet17 = {0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x02,
                                      0x04, 0x01, 0x55, 0x02, 0x01,
                                      0x02, 0x01, 0x44, 0x02, 0x01};
+    const auto notification17 = Core::Aap::NotificationParser::Parse(packet17);
+    QVERIFY(notification17.has_value());
+    QCOMPARE(notification17->batteries.size(), 2);
+
+    std::vector<uint8_t> packet22 = {0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x03,
+                                     0x04, 0x01, 0x55, 0x02, 0x01,
+                                     0x02, 0x01, 0x44, 0x02, 0x01,
+                                     0x08, 0x01, 0x33, 0x02, 0x01};
     const auto notification22 = Core::Aap::NotificationParser::Parse(packet22);
     QVERIFY(notification22.has_value());
-    QCOMPARE(notification22->batteries.size(), 2);
+    QCOMPARE(notification22->batteries.size(), 3);
 }
 
 void AapDomainTests::ParsesEarDetectionPacket()
@@ -160,7 +167,8 @@ void AapDomainTests::ParsesEarDetectionPacket()
 
 void AapDomainTests::RenameDoesNotSplitUtf8Codepoint()
 {
-    const std::string name = std::string{"日本語"} + std::string(40, 'x');
+    const std::array<char, 9> utf8Name = {'\xe6', '\x97', '\xa5', '\xe6', '\x9c', '\xac', '\xe8', '\xaa', '\x9e'};
+    const std::string name = std::string(utf8Name.begin(), utf8Name.end()) + std::string(40, 'x');
     const auto packet = Core::Aap::Packets::Rename::ForName(name);
     QCOMPARE(static_cast<int>(packet[7]), 32);
     QCOMPARE(packet.size(), 7U + 2U + 32U);

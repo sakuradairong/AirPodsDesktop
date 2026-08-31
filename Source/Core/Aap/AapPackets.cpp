@@ -70,7 +70,7 @@ std::vector<uint8_t> CreateControlCommand(
 std::optional<uint8_t> ParseControlCommandValueByte(
     std::span<const uint8_t> data, uint8_t expectedIdentifier)
 {
-    if (!StartsWith(data, kControlCommandHeader) || data.size() < kControlCommandHeader.size() + 2) {
+    if (!StartsWith(data, kControlCommandHeader) || data.size() != kControlCommandPacketSize) {
         return std::nullopt;
     }
 

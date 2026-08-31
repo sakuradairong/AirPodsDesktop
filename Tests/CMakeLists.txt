@@ -55,3 +55,20 @@ target_link_libraries(
 
 target_include_directories(AacpSessionTests PRIVATE "${CMAKE_SOURCE_DIR}")
 add_test(NAME AacpSessionTests COMMAND AacpSessionTests)
+
+add_executable(
+    AacpBridgeTests
+
+    AacpBridgeTests.cpp
+)
+
+target_link_libraries(
+    AacpBridgeTests
+
+    PRIVATE
+    apd_aacp_bridge
+    Qt5::Test
+)
+
+target_include_directories(AacpBridgeTests PRIVATE "${CMAKE_SOURCE_DIR}")
+add_test(NAME AacpBridgeTests COMMAND AacpBridgeTests)

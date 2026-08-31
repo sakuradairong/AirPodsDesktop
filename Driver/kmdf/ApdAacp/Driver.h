@@ -32,6 +32,7 @@ typedef struct _APD_AACP_DEVICE_CONTEXT {
     WDFWAITLOCK ConnectionLock;
     L2CAP_CHANNEL_HANDLE ChannelHandle;
     BOOLEAN Connected;
+    ULONG SessionGeneration;
 
     WDFQUEUE ReceiveQueue;
     PKTHREAD ReceiveThread;

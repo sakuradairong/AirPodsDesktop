@@ -35,6 +35,34 @@ ApdAacpEvtIoDeviceControl(
     case IOCTL_APD_AACP_RECEIVE:
         ApdAacpHandleReceive(context, Request);
         break;
+    case IOCTL_APD_AACP_GET_STATUS:
+    {
+        APD_AACP_STATUS status;
+        PVOID outputBuffer;
+        size_t outputLength;
+        NTSTATUS getStatus;
+
+        RtlZeroMemory(&status, sizeof(status));
+        status.AbiVersion = APD_AACP_ABI_VERSION;
+        status.StructureSize = sizeof(status);
+        status.RemoteAddress = context->RemoteAddress;
+
+        WdfWaitLockAcquire(context->ConnectionLock, NULL);
+        status.ConnectionState =
+            context->Connected ? ApdAacpConnectionConnected : ApdAacpConnectionDisconnected;
+        status.SessionGeneration = context->SessionGeneration;
+        WdfWaitLockRelease(context->ConnectionLock);
+
+        getStatus = WdfRequestRetrieveOutputBuffer(Request, sizeof(status), &outputBuffer, &outputLength);
+        if (!NT_SUCCESS(getStatus)) {
+            WdfRequestComplete(Request, getStatus);
+            break;
+        }
+
+        RtlCopyMemory(outputBuffer, &status, sizeof(status));
+        WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, sizeof(status));
+        break;
+    }
     default:
         WdfRequestComplete(Request, STATUS_INVALID_DEVICE_REQUEST);
         break;

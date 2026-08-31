@@ -26,6 +26,7 @@ inline constexpr std::size_t kMaxPacketSize = 512;
 namespace Packets {
 
 inline constexpr std::array<uint8_t, 6> kControlCommandHeader = {0x04, 0x00, 0x04, 0x00, 0x09, 0x00};
+inline constexpr std::size_t kControlCommandPacketSize = kControlCommandHeader.size() + 5;
 
 namespace ControlIdentifier {
 inline constexpr uint8_t kListeningMode = 0x0D;

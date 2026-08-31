@@ -325,6 +325,19 @@ bool Manager::SetConversationalAwareness(bool enabled)
     return _aacpSession.SetConversationalAwareness(enabled);
 }
 
+#if defined(APD_BUILD_TESTS)
+void Manager::DeliverAacpStateForTesting(
+    const Aacp::SessionState &sessionState, uint64_t generation)
+{
+    OnAacpStateChanged(sessionState, generation);
+}
+
+void Manager::SetActiveAacpGenerationForTesting(uint64_t generation)
+{
+    _activeAacpGeneration = generation;
+}
+#endif
+
 void Manager::OnAacpStateChanged(const Aacp::SessionState &sessionState, uint64_t generation)
 {
     std::lock_guard<std::mutex> lock{_mutex};

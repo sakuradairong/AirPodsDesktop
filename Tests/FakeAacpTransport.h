@@ -1,11 +1,12 @@
 #pragma once
 
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <mutex>
-#include <optional>
 #include <span>
 #include <vector>
 
@@ -18,6 +19,7 @@ public:
     bool connectResult{true};
     bool sendResult{true};
     bool available{true};
+    bool autoRespond{false};
     std::function<void(const std::vector<uint8_t> &)> onSend;
 
     bool IsAvailable() const override
@@ -31,6 +33,7 @@ public:
             return false;
         }
         std::lock_guard lock{_mutex};
+        _cancelRequested = false;
         _connected = true;
         _address = bluetoothAddress;
         return true;
@@ -60,7 +63,9 @@ public:
             onSend(packet);
         }
 
-        MaybeAutoRespond(packet);
+        if (autoRespond) {
+            MaybeAutoRespond(packet);
+        }
         return true;
     }
 
@@ -71,6 +76,13 @@ public:
             return Core::Aacp::ReceiveResult::Error;
         }
 
+        if (!_responses.empty()) {
+            const auto packet = std::move(_responses.front());
+            _responses.pop_front();
+            buffer.assign(packet.begin(), packet.end());
+            return Core::Aacp::ReceiveResult::Ok;
+        }
+
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
         while (_responses.empty() && !_cancelRequested) {
             if (_cv.wait_until(lock, deadline) == std::cv_status::timeout) {
@@ -78,19 +90,19 @@ public:
             }
         }
 
+        if (!_responses.empty()) {
+            const auto packet = std::move(_responses.front());
+            _responses.pop_front();
+            buffer.assign(packet.begin(), packet.end());
+            return Core::Aacp::ReceiveResult::Ok;
+        }
+
         if (_cancelRequested) {
             _cancelRequested = false;
             return Core::Aacp::ReceiveResult::Cancelled;
         }
 
-        if (_responses.empty()) {
-            return Core::Aacp::ReceiveResult::Timeout;
-        }
-
-        const auto packet = std::move(_responses.front());
-        _responses.pop_front();
-        buffer.assign(packet.begin(), packet.end());
-        return Core::Aacp::ReceiveResult::Ok;
+        return Core::Aacp::ReceiveResult::Timeout;
     }
 
     void CancelReceive() override
@@ -114,9 +126,10 @@ public:
         _cv.notify_all();
     }
 
-    const std::vector<std::vector<uint8_t>> &SentPackets() const
+    std::size_t SentPacketCount() const
     {
-        return _sentPackets;
+        std::lock_guard lock{_mutex};
+        return _sentPackets.size();
     }
 
     void ClearSentPackets()

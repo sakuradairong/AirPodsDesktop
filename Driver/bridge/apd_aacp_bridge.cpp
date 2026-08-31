@@ -7,6 +7,7 @@
 #include "apd_aacp_bridge.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -27,25 +28,39 @@
 
 namespace {
 
-constexpr DWORD kReceiveIoctl = IOCTL_APD_AACP_RECEIVE;
+struct ReceiveContext {
+    uint8_t buffer[APD_AACP_MAX_PACKET_SIZE]{};
+    OVERLAPPED overlapped{};
+    HANDLE event{nullptr};
+    bool pending{false};
+    bool completed{false};
+    DWORD completedBytes{0};
+};
 
 struct BridgeState {
     std::mutex mutex;
-    HANDLE deviceHandle{INVALID_HANDLE_VALUE};
-    HANDLE receiveEvent{nullptr};
-    OVERLAPPED receiveOverlapped{};
-    bool receivePending{false};
+    HANDLE syncHandle{INVALID_HANDLE_VALUE};
+    HANDLE asyncHandle{INVALID_HANDLE_VALUE};
+    ReceiveContext receive;
     bool loopbackMode{false};
     bool testLoopbackEnabled{false};
     uint64_t connectedAddress{0};
     std::vector<uint8_t> loopbackBuffer;
     std::wstring devicePath;
+    std::vector<std::wstring> testInterfacePaths;
+    bool useTestInterfacePaths{false};
+    uint32_t loopbackReceiveDelayMs{0};
+    bool loopbackCancelRequested{false};
 };
 
 BridgeState g_state;
 
 std::vector<std::wstring> EnumerateDeviceInterfacePaths()
 {
+    if (g_state.useTestInterfacePaths) {
+        return g_state.testInterfacePaths;
+    }
+
     ULONG bufferLength = 0;
     CONFIGRET configResult = CM_Get_Device_Interface_List_SizeW(
         &bufferLength, (LPGUID)&GUID_DEVINTERFACE_APD_AACP, nullptr,
@@ -63,80 +78,136 @@ std::vector<std::wstring> EnumerateDeviceInterfacePaths()
     }
 
     std::vector<std::wstring> paths;
-    for (wchar_t *cursor = buffer.data(); *cursor != L'\0';
-         cursor += std::wcslen(cursor) + 1)
-    {
+    for (wchar_t *cursor = buffer.data(); *cursor != L'\0'; cursor += std::wcslen(cursor) + 1) {
         paths.emplace_back(cursor);
     }
     return paths;
 }
 
-bool EnsureReceiveEvent()
+bool EnsureReceiveEventLocked()
 {
-    if (g_state.receiveEvent != nullptr) {
+    if (g_state.receive.event != nullptr) {
         return true;
     }
 
-    g_state.receiveEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (g_state.receiveEvent == nullptr) {
+    g_state.receive.event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (g_state.receive.event == nullptr) {
         return false;
     }
 
-    std::memset(&g_state.receiveOverlapped, 0, sizeof(g_state.receiveOverlapped));
-    g_state.receiveOverlapped.hEvent = g_state.receiveEvent;
+    std::memset(&g_state.receive.overlapped, 0, sizeof(g_state.receive.overlapped));
+    g_state.receive.overlapped.hEvent = g_state.receive.event;
     return true;
 }
 
-void CloseDeviceHandleLocked()
+void ResetReceiveContextLocked()
 {
-    if (g_state.receivePending && g_state.deviceHandle != INVALID_HANDLE_VALUE) {
-        CancelIoEx(g_state.deviceHandle, &g_state.receiveOverlapped);
-        DWORD bytesReturned = 0;
-        DeviceIoControl(
-            g_state.deviceHandle, kReceiveIoctl, nullptr, 0, nullptr, 0, &bytesReturned,
-            &g_state.receiveOverlapped);
-        g_state.receivePending = false;
+    g_state.receive.pending = false;
+    g_state.receive.completed = false;
+    g_state.receive.completedBytes = 0;
+}
+
+bool DrainReceiveLocked()
+{
+    if (g_state.asyncHandle == INVALID_HANDLE_VALUE) {
+        ResetReceiveContextLocked();
+        return true;
     }
 
-    if (g_state.deviceHandle != INVALID_HANDLE_VALUE) {
-        CloseHandle(g_state.deviceHandle);
-        g_state.deviceHandle = INVALID_HANDLE_VALUE;
+    if (!EnsureReceiveEventLocked()) {
+        return false;
     }
 
-    if (g_state.receiveEvent != nullptr) {
-        CloseHandle(g_state.receiveEvent);
-        g_state.receiveEvent = nullptr;
+    if (g_state.receive.pending) {
+        CancelIoEx(g_state.asyncHandle, &g_state.receive.overlapped);
+        DWORD bytesTransferred = 0;
+        GetOverlappedResult(
+            g_state.asyncHandle, &g_state.receive.overlapped, &bytesTransferred, TRUE);
+        g_state.receive.pending = false;
     }
 
+    ResetReceiveContextLocked();
+    return true;
+}
+
+void CloseHandlesLocked()
+{
+    DrainReceiveLocked();
+
+    if (g_state.syncHandle != INVALID_HANDLE_VALUE) {
+        CloseHandle(g_state.syncHandle);
+        g_state.syncHandle = INVALID_HANDLE_VALUE;
+    }
+
+    if (g_state.asyncHandle != INVALID_HANDLE_VALUE) {
+        CloseHandle(g_state.asyncHandle);
+        g_state.asyncHandle = INVALID_HANDLE_VALUE;
+    }
+
+    if (g_state.receive.event != nullptr) {
+        CloseHandle(g_state.receive.event);
+        g_state.receive.event = nullptr;
+    }
+
+    std::memset(&g_state.receive.overlapped, 0, sizeof(g_state.receive.overlapped));
     g_state.devicePath.clear();
     g_state.loopbackMode = false;
 }
 
-bool OpenDriverDeviceLocked()
+bool QueryDriverStatusLocked(APD_AACP_STATUS &status)
 {
-    if (g_state.deviceHandle != INVALID_HANDLE_VALUE) {
-        return true;
-    }
-
-    const auto paths = EnumerateDeviceInterfacePaths();
-    if (paths.empty()) {
+    DWORD bytesReturned = 0;
+    if (!DeviceIoControl(
+            g_state.syncHandle, IOCTL_APD_AACP_GET_STATUS, nullptr, 0, &status, sizeof(status),
+            &bytesReturned, nullptr))
+    {
         return false;
     }
-    if (paths.size() != 1) {
+
+    return bytesReturned == sizeof(status) && status.AbiVersion == APD_AACP_ABI_VERSION &&
+           status.StructureSize == sizeof(status);
+}
+
+bool OpenDriverDeviceLocked()
+{
+    if (g_state.syncHandle != INVALID_HANDLE_VALUE && g_state.asyncHandle != INVALID_HANDLE_VALUE) {
+        APD_AACP_STATUS status{};
+        return QueryDriverStatusLocked(status);
+    }
+
+    CloseHandlesLocked();
+
+    const auto paths = EnumerateDeviceInterfacePaths();
+    if (paths.empty() || paths.size() != 1) {
         return false;
     }
 
     g_state.devicePath = paths.front();
-    g_state.deviceHandle = CreateFileW(
+
+    g_state.syncHandle = CreateFileW(
         g_state.devicePath.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-        nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
-    if (g_state.deviceHandle == INVALID_HANDLE_VALUE) {
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (g_state.syncHandle == INVALID_HANDLE_VALUE) {
         g_state.devicePath.clear();
         return false;
     }
 
-    if (!EnsureReceiveEvent()) {
-        CloseDeviceHandleLocked();
+    g_state.asyncHandle = CreateFileW(
+        g_state.devicePath.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+    if (g_state.asyncHandle == INVALID_HANDLE_VALUE) {
+        CloseHandlesLocked();
+        return false;
+    }
+
+    if (!EnsureReceiveEventLocked()) {
+        CloseHandlesLocked();
+        return false;
+    }
+
+    APD_AACP_STATUS status{};
+    if (!QueryDriverStatusLocked(status)) {
+        CloseHandlesLocked();
         return false;
     }
 
@@ -148,66 +219,124 @@ bool SendViaDriverLocked(const uint8_t *data, std::size_t length)
 {
     DWORD bytesReturned = 0;
     return DeviceIoControl(
-               g_state.deviceHandle, IOCTL_APD_AACP_SEND, const_cast<uint8_t *>(data),
+               g_state.syncHandle, IOCTL_APD_AACP_SEND, const_cast<uint8_t *>(data),
                static_cast<DWORD>(length), nullptr, 0, &bytesReturned, nullptr) != FALSE;
 }
 
-int ReceiveViaDriverLocked(uint8_t *buffer, std::size_t *inOutLength, uint32_t timeoutMs)
+bool BeginReceiveLocked()
 {
-    if (!EnsureReceiveEvent()) {
-        return -1;
+    if (!EnsureReceiveEventLocked()) {
+        return false;
     }
 
-    if (!g_state.receivePending) {
-        ResetEvent(g_state.receiveEvent);
-        std::memset(&g_state.receiveOverlapped, 0, sizeof(g_state.receiveOverlapped));
-        g_state.receiveOverlapped.hEvent = g_state.receiveEvent;
+    ResetEvent(g_state.receive.event);
+    std::memset(&g_state.receive.overlapped, 0, sizeof(g_state.receive.overlapped));
+    g_state.receive.overlapped.hEvent = g_state.receive.event;
+    g_state.receive.completed = false;
+    g_state.receive.completedBytes = 0;
 
-        DWORD bytesReturned = 0;
-        const BOOL started = DeviceIoControl(
-            g_state.deviceHandle, kReceiveIoctl, nullptr, 0, buffer, static_cast<DWORD>(*inOutLength),
-            &bytesReturned, &g_state.receiveOverlapped);
-        if (started) {
-            *inOutLength = bytesReturned;
-            return static_cast<int>(bytesReturned);
-        }
-
-        const DWORD error = GetLastError();
-        if (error != ERROR_IO_PENDING) {
-            if (error == ERROR_DEVICE_NOT_CONNECTED) {
-                return -2;
-            }
-            return -1;
-        }
-        g_state.receivePending = true;
+    DWORD bytesReturned = 0;
+    const BOOL started = DeviceIoControl(
+        g_state.asyncHandle, IOCTL_APD_AACP_RECEIVE, nullptr, 0, g_state.receive.buffer,
+        static_cast<DWORD>(sizeof(g_state.receive.buffer)), &bytesReturned, &g_state.receive.overlapped);
+    if (started) {
+        g_state.receive.completedBytes = bytesReturned;
+        g_state.receive.completed = bytesReturned > 0;
+        g_state.receive.pending = false;
+        return true;
     }
 
-    const DWORD waitResult = WaitForSingleObject(g_state.receiveEvent, timeoutMs);
+    const DWORD error = GetLastError();
+    if (error == ERROR_IO_PENDING) {
+        g_state.receive.pending = true;
+        return true;
+    }
+
+    if (error == ERROR_DEVICE_NOT_CONNECTED) {
+        return false;
+    }
+
+    return false;
+}
+
+bool FinalizePendingReceiveLocked(DWORD waitResult)
+{
+    if (!g_state.receive.pending) {
+        return g_state.receive.completed;
+    }
+
     if (waitResult == WAIT_TIMEOUT) {
-        return 0;
+        return false;
     }
+
     if (waitResult != WAIT_OBJECT_0) {
-        return -1;
+        g_state.receive.pending = false;
+        return false;
     }
 
     DWORD bytesTransferred = 0;
     if (!GetOverlappedResult(
-            g_state.deviceHandle, &g_state.receiveOverlapped, &bytesTransferred, FALSE))
+            g_state.asyncHandle, &g_state.receive.overlapped, &bytesTransferred, FALSE))
     {
-        g_state.receivePending = false;
+        g_state.receive.pending = false;
         const DWORD error = GetLastError();
         if (error == ERROR_OPERATION_ABORTED) {
-            return -3;
+            return false;
         }
-        if (error == ERROR_DEVICE_NOT_CONNECTED) {
+        return false;
+    }
+
+    g_state.receive.pending = false;
+    g_state.receive.completed = bytesTransferred > 0;
+    g_state.receive.completedBytes = bytesTransferred;
+    return g_state.receive.completed;
+}
+
+int ReceiveViaDriverLocked(uint8_t *buffer, std::size_t *inOutLength, uint32_t timeoutMs)
+{
+    if (g_state.receive.completed) {
+        const auto copyLength =
+            std::min<std::size_t>(*inOutLength, static_cast<std::size_t>(g_state.receive.completedBytes));
+        std::memcpy(buffer, g_state.receive.buffer, copyLength);
+        *inOutLength = copyLength;
+        g_state.receive.completed = false;
+        g_state.receive.completedBytes = 0;
+        return static_cast<int>(copyLength);
+    }
+
+    if (!g_state.receive.pending) {
+        if (!BeginReceiveLocked()) {
             return -2;
+        }
+        if (g_state.receive.completed) {
+            const auto copyLength = std::min<std::size_t>(
+                *inOutLength, static_cast<std::size_t>(g_state.receive.completedBytes));
+            std::memcpy(buffer, g_state.receive.buffer, copyLength);
+            *inOutLength = copyLength;
+            g_state.receive.completed = false;
+            g_state.receive.completedBytes = 0;
+            return static_cast<int>(copyLength);
+        }
+    }
+
+    const DWORD waitResult = WaitForSingleObject(g_state.receive.event, timeoutMs);
+    if (!FinalizePendingReceiveLocked(waitResult)) {
+        if (waitResult == WAIT_TIMEOUT) {
+            return 0;
+        }
+        if (waitResult == WAIT_OBJECT_0 && !g_state.receive.completed) {
+            return -3;
         }
         return -1;
     }
 
-    g_state.receivePending = false;
-    *inOutLength = bytesTransferred;
-    return static_cast<int>(bytesTransferred);
+    const auto copyLength =
+        std::min<std::size_t>(*inOutLength, static_cast<std::size_t>(g_state.receive.completedBytes));
+    std::memcpy(buffer, g_state.receive.buffer, copyLength);
+    *inOutLength = copyLength;
+    g_state.receive.completed = false;
+    g_state.receive.completedBytes = 0;
+    return static_cast<int>(copyLength);
 }
 
 } // namespace
@@ -219,7 +348,28 @@ extern "C" void ApdAacp_SetLoopbackModeForTesting(bool enabled)
     if (!enabled) {
         g_state.loopbackBuffer.clear();
         g_state.loopbackMode = false;
+        g_state.loopbackReceiveDelayMs = 0;
     }
+}
+
+extern "C" void ApdAacp_SetInterfacePathsForTesting(const wchar_t *const *paths, std::size_t count)
+{
+    std::lock_guard lock{g_state.mutex};
+    g_state.testInterfacePaths.clear();
+    if (paths != nullptr) {
+        for (std::size_t i = 0; i < count; ++i) {
+            if (paths[i] != nullptr) {
+                g_state.testInterfacePaths.emplace_back(paths[i]);
+            }
+        }
+    }
+    g_state.useTestInterfacePaths = true;
+}
+
+extern "C" void ApdAacp_SetLoopbackReceiveDelayForTesting(uint32_t delayMs)
+{
+    std::lock_guard lock{g_state.mutex};
+    g_state.loopbackReceiveDelayMs = delayMs;
 }
 
 extern "C" bool ApdAacp_IsAvailable()
@@ -248,7 +398,7 @@ extern "C" bool ApdAacp_Connect(uint64_t bluetoothAddress)
 
     DWORD bytesReturned = 0;
     if (!DeviceIoControl(
-            g_state.deviceHandle, IOCTL_APD_AACP_CONNECT, nullptr, 0, nullptr, 0, &bytesReturned,
+            g_state.syncHandle, IOCTL_APD_AACP_CONNECT, nullptr, 0, nullptr, 0, &bytesReturned,
             nullptr))
     {
         return false;
@@ -256,6 +406,7 @@ extern "C" bool ApdAacp_Connect(uint64_t bluetoothAddress)
 
     g_state.connectedAddress = bluetoothAddress;
     g_state.loopbackBuffer.clear();
+    ResetReceiveContextLocked();
     return true;
 }
 
@@ -263,24 +414,20 @@ extern "C" void ApdAacp_Disconnect()
 {
     std::lock_guard lock{g_state.mutex};
 
-    if (!g_state.loopbackMode && g_state.deviceHandle != INVALID_HANDLE_VALUE) {
-        if (g_state.receivePending) {
-            CancelIoEx(g_state.deviceHandle, &g_state.receiveOverlapped);
+    if (!g_state.loopbackMode) {
+        DrainReceiveLocked();
+
+        if (g_state.syncHandle != INVALID_HANDLE_VALUE) {
             DWORD bytesReturned = 0;
             DeviceIoControl(
-                g_state.deviceHandle, kReceiveIoctl, nullptr, 0, nullptr, 0, &bytesReturned,
-                &g_state.receiveOverlapped);
-            g_state.receivePending = false;
+                g_state.syncHandle, IOCTL_APD_AACP_DISCONNECT, nullptr, 0, nullptr, 0, &bytesReturned,
+                nullptr);
         }
-
-        DWORD bytesReturned = 0;
-        DeviceIoControl(
-            g_state.deviceHandle, IOCTL_APD_AACP_DISCONNECT, nullptr, 0, nullptr, 0, &bytesReturned,
-            nullptr);
     }
 
     g_state.connectedAddress = 0;
     g_state.loopbackBuffer.clear();
+    ResetReceiveContextLocked();
 }
 
 extern "C" bool ApdAacp_Send(const uint8_t *data, std::size_t length)
@@ -311,8 +458,29 @@ extern "C" int ApdAacp_Receive(uint8_t *buffer, std::size_t *inOutLength, uint32
 
     if (g_state.loopbackMode) {
         if (g_state.loopbackBuffer.empty()) {
+            const auto delay = g_state.loopbackReceiveDelayMs;
             lock.unlock();
-            Sleep(timeoutMs);
+
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(
+                                      delay > 0 ? delay : timeoutMs);
+            while (std::chrono::steady_clock::now() < deadline) {
+                {
+                    std::lock_guard wakeLock{g_state.mutex};
+                    if (g_state.loopbackCancelRequested) {
+                        g_state.loopbackCancelRequested = false;
+                        return -3;
+                    }
+                    if (!g_state.loopbackBuffer.empty()) {
+                        const auto copyLength = std::min<std::size_t>(
+                            *inOutLength, g_state.loopbackBuffer.size());
+                        std::memcpy(buffer, g_state.loopbackBuffer.data(), copyLength);
+                        *inOutLength = copyLength;
+                        g_state.loopbackBuffer.clear();
+                        return static_cast<int>(copyLength);
+                    }
+                }
+                Sleep(10);
+            }
             return 0;
         }
 
@@ -324,18 +492,29 @@ extern "C" int ApdAacp_Receive(uint8_t *buffer, std::size_t *inOutLength, uint32
         return static_cast<int>(copyLength);
     }
 
-    lock.unlock();
     return ReceiveViaDriverLocked(buffer, inOutLength, timeoutMs);
 }
 
 extern "C" void ApdAacp_CancelReceive()
 {
     std::lock_guard lock{g_state.mutex};
-    if (g_state.loopbackMode || g_state.deviceHandle == INVALID_HANDLE_VALUE) {
+
+    if (g_state.loopbackMode) {
+        g_state.loopbackCancelRequested = true;
         return;
     }
 
-    if (g_state.receivePending) {
-        CancelIoEx(g_state.deviceHandle, &g_state.receiveOverlapped);
+    if (g_state.asyncHandle == INVALID_HANDLE_VALUE) {
+        return;
+    }
+
+    if (g_state.receive.pending) {
+        CancelIoEx(g_state.asyncHandle, &g_state.receive.overlapped);
+        DWORD bytesTransferred = 0;
+        GetOverlappedResult(
+            g_state.asyncHandle, &g_state.receive.overlapped, &bytesTransferred, TRUE);
+        g_state.receive.pending = false;
+        g_state.receive.completed = false;
+        g_state.receive.completedBytes = 0;
     }
 }

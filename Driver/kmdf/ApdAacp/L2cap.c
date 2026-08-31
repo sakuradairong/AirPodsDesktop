@@ -206,6 +206,7 @@ ApdAacpConnectChannel(PAPD_AACP_DEVICE_CONTEXT DeviceContext)
         status = ApdAacpStartReceiveThread(DeviceContext);
         if (NT_SUCCESS(status)) {
             DeviceContext->Connected = TRUE;
+            ++DeviceContext->SessionGeneration;
         }
         else {
             ApdAacpCloseChannelLocked(DeviceContext);

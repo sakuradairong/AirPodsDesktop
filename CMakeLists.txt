@@ -651,6 +651,7 @@ target_link_libraries(
 #
 
 if (APD_BUILD_TESTS)
+    target_compile_definitions(apd_core PUBLIC APD_BUILD_TESTS)
     include(CTest)
     add_subdirectory(Tests)
 endif()

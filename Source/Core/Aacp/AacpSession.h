@@ -46,6 +46,7 @@ public:
     using StateCallback = std::function<void(const SessionState &, uint64_t generation)>;
 
     static constexpr std::chrono::milliseconds kHandshakeDeadline{15000};
+    static constexpr std::chrono::milliseconds kReceivePollInterval{100};
     static constexpr int kHandshakeMaxRetries = 3;
 
     explicit Session(std::unique_ptr<Transport> transport = CreatePlatformTransport());
@@ -69,6 +70,13 @@ public:
 private:
     enum class HandshakeStep { None, AwaitingFeaturesAck, Complete };
 
+    struct NotificationPlan {
+        std::optional<SessionFailureReason> failure;
+        std::vector<uint8_t> outboundPacket;
+        std::optional<SessionState> notifyState;
+        bool shouldNotify{false};
+    };
+
     std::unique_ptr<Transport> _transport;
     mutable std::mutex _mutex;
     SessionState _state;
@@ -82,13 +90,16 @@ private:
     std::chrono::milliseconds _handshakeDeadlineDuration{kHandshakeDeadline};
     uint64_t _connectedAddress{0};
 
-    void NotifyStateUnlocked(const SessionState &state);
+    void InvokeCallback(const SessionState &state, uint64_t generation);
     void UpdateState(const SessionState &state);
+    NotificationPlan PlanNotification(const Aap::ParsedNotification &notification);
     void HandleNotification(const Aap::ParsedNotification &notification);
-    bool SendHandshake();
+    bool SendCurrentHandshakePacket();
     bool WritePacket(const std::vector<uint8_t> &packet, bool allowBeforeHandshakeComplete = false);
     void FailSession(SessionFailureReason reason);
+    void CloseTransport();
     bool IsHandshakeExpired() const;
+    bool HandleHandshakeExpiry();
 };
 
 } // namespace Core::Aacp

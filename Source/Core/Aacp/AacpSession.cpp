@@ -31,30 +31,38 @@ bool Session::Connect(uint64_t bluetoothAddress)
 
     const auto generation = ++_deviceGeneration;
 
+    SessionState failed;
+    StateCallback callback;
     {
         std::lock_guard lock{_mutex};
+
         if (!_transport->Connect(bluetoothAddress)) {
             LOG(Warn, "AACP transport connect failed for address {:#x}", bluetoothAddress);
-            SessionState failed;
             failed.failureReason = SessionFailureReason::ConnectFailed;
             failed.deviceGeneration = generation;
-            NotifyStateUnlocked(failed);
-            return false;
+            callback = _onStateChanged;
         }
+        else {
+            _connectedAddress = bluetoothAddress;
+            _handshakeStep = HandshakeStep::None;
+            _handshakeRetries = 0;
+            _handshakeDeadline = std::chrono::steady_clock::now() + _handshakeDeadlineDuration;
+            _state = SessionState{};
+            _state.connected = true;
+            _state.deviceGeneration = generation;
+            _running = true;
+        }
+    }
 
-        _connectedAddress = bluetoothAddress;
-        _handshakeStep = HandshakeStep::None;
-        _handshakeRetries = 0;
-        _handshakeDeadline = std::chrono::steady_clock::now() + _handshakeDeadlineDuration;
-        _state = SessionState{};
-        _state.connected = true;
-        _state.deviceGeneration = generation;
-        _running = true;
+    if (callback) {
+        InvokeCallback(failed, generation);
+        return false;
     }
 
     UpdateState(GetState());
 
-    if (!SendHandshake()) {
+    if (!SendCurrentHandshakePacket()) {
+        CloseTransport();
         FailSession(SessionFailureReason::HandshakeSendFailed);
         return false;
     }
@@ -92,7 +100,7 @@ void Session::Disconnect()
     }
 
     if (callback) {
-        callback(cleared, generation);
+        InvokeCallback(cleared, generation);
     }
 }
 
@@ -127,32 +135,23 @@ void Session::SetOnStateChanged(StateCallback callback)
 
 void Session::ReceiveLoop(std::stop_token stopToken)
 {
-    using namespace std::chrono_literals;
-
     while (!stopToken.stop_requested() && _running.load()) {
-        if (IsHandshakeExpired()) {
-            if (_handshakeRetries < kHandshakeMaxRetries) {
-                ++_handshakeRetries;
-                _handshakeDeadline = std::chrono::steady_clock::now() + _handshakeDeadlineDuration;
-                if (!SendHandshake()) {
-                    FailSession(SessionFailureReason::HandshakeSendFailed);
-                    return;
-                }
-            }
-            else {
-                FailSession(SessionFailureReason::HandshakeTimeout);
-                return;
-            }
+        if (HandleHandshakeExpiry()) {
+            return;
         }
 
         std::vector<uint8_t> buffer;
         buffer.resize(Aap::kMaxPacketSize);
 
-        const auto result = _transport->Receive(buffer, 1000);
+        const auto result = _transport->Receive(
+            buffer, static_cast<uint32_t>(kReceivePollInterval.count()));
         switch (result) {
         case ReceiveResult::Ok:
             break;
         case ReceiveResult::Timeout:
+            if (HandleHandshakeExpiry()) {
+                return;
+            }
             continue;
         case ReceiveResult::Cancelled:
             return;
@@ -174,22 +173,11 @@ void Session::ReceiveLoop(std::stop_token stopToken)
     }
 }
 
-void Session::NotifyStateUnlocked(const SessionState &state)
-{
-    _state = state;
-    if (_onStateChanged) {
-        _onStateChanged(state, state.deviceGeneration);
-    }
-}
-
-void Session::UpdateState(const SessionState &state)
+void Session::InvokeCallback(const SessionState &state, uint64_t generation)
 {
     StateCallback callback;
-    uint64_t generation = 0;
     {
         std::lock_guard lock{_mutex};
-        _state = state;
-        generation = _state.deviceGeneration;
         callback = _onStateChanged;
     }
 
@@ -198,83 +186,122 @@ void Session::UpdateState(const SessionState &state)
     }
 }
 
-void Session::HandleNotification(const Aap::ParsedNotification &notification)
+void Session::UpdateState(const SessionState &state)
 {
-    std::vector<uint8_t> outboundPacket;
-    SessionState nextState;
-    bool shouldNotify = false;
-
     {
         std::lock_guard lock{_mutex};
-        nextState = _state;
+        _state = state;
+    }
+    InvokeCallback(state, state.deviceGeneration);
+}
 
-        switch (notification.kind) {
-        case Aap::NotificationKind::HandshakeAck:
-            if (_handshakeStep != HandshakeStep::None) {
-                LOG(Warn, "AACP handshake ACK received out of order");
-                return;
-            }
-            outboundPacket.assign(
-                Aap::Packets::Connection::kSetSpecificFeatures.begin(),
-                Aap::Packets::Connection::kSetSpecificFeatures.end());
-            _handshakeStep = HandshakeStep::AwaitingFeaturesAck;
-            break;
-        case Aap::NotificationKind::FeaturesAck:
-            if (_handshakeStep != HandshakeStep::AwaitingFeaturesAck) {
-                LOG(Warn, "AACP features ACK received out of order");
-                FailSession(SessionFailureReason::HandshakeOutOfOrder);
-                return;
-            }
-            outboundPacket.assign(
-                Aap::Packets::Connection::kRequestNotifications.begin(),
-                Aap::Packets::Connection::kRequestNotifications.end());
-            _handshakeStep = HandshakeStep::Complete;
-            nextState.handshakeComplete = true;
-            shouldNotify = true;
-            break;
-        case Aap::NotificationKind::ListeningModeChanged:
-            if (notification.listeningMode.has_value()) {
-                nextState.listeningMode = notification.listeningMode;
-                shouldNotify = true;
-            }
-            break;
-        case Aap::NotificationKind::ConversationalAwarenessChanged:
-            if (notification.conversationalAwareness.has_value()) {
-                nextState.conversationalAwareness = notification.conversationalAwareness;
-                shouldNotify = true;
-            }
-            break;
-        case Aap::NotificationKind::BatteryStatus:
-        case Aap::NotificationKind::EarDetection:
-        case Aap::NotificationKind::Metadata:
-        case Aap::NotificationKind::Unknown:
-            break;
-        }
+Session::NotificationPlan Session::PlanNotification(const Aap::ParsedNotification &notification)
+{
+    NotificationPlan plan;
+    std::lock_guard lock{_mutex};
+    plan.notifyState = _state;
 
-        if (shouldNotify) {
-            _state = nextState;
+    switch (notification.kind) {
+    case Aap::NotificationKind::HandshakeAck:
+        if (_handshakeStep != HandshakeStep::None) {
+            LOG(Warn, "AACP handshake ACK received out of order");
+            return plan;
         }
+        plan.outboundPacket.assign(
+            Aap::Packets::Connection::kSetSpecificFeatures.begin(),
+            Aap::Packets::Connection::kSetSpecificFeatures.end());
+        _handshakeStep = HandshakeStep::AwaitingFeaturesAck;
+        break;
+    case Aap::NotificationKind::FeaturesAck:
+        if (_handshakeStep != HandshakeStep::AwaitingFeaturesAck) {
+            LOG(Warn, "AACP features ACK received out of order");
+            plan.failure = SessionFailureReason::HandshakeOutOfOrder;
+            return plan;
+        }
+        plan.outboundPacket.assign(
+            Aap::Packets::Connection::kRequestNotifications.begin(),
+            Aap::Packets::Connection::kRequestNotifications.end());
+        _handshakeStep = HandshakeStep::Complete;
+        plan.notifyState->handshakeComplete = true;
+        plan.shouldNotify = true;
+        break;
+    case Aap::NotificationKind::ListeningModeChanged:
+        if (notification.listeningMode.has_value()) {
+            plan.notifyState->listeningMode = notification.listeningMode;
+            plan.shouldNotify = true;
+        }
+        break;
+    case Aap::NotificationKind::ConversationalAwarenessChanged:
+        if (notification.conversationalAwareness.has_value()) {
+            plan.notifyState->conversationalAwareness = notification.conversationalAwareness;
+            plan.shouldNotify = true;
+        }
+        break;
+    case Aap::NotificationKind::BatteryStatus:
+    case Aap::NotificationKind::EarDetection:
+    case Aap::NotificationKind::Metadata:
+    case Aap::NotificationKind::Unknown:
+        plan.notifyState.reset();
+        plan.shouldNotify = false;
+        break;
     }
 
-    if (!outboundPacket.empty()) {
-        if (!WritePacket(outboundPacket, true)) {
+    if (plan.notifyState.has_value()) {
+        _state = *plan.notifyState;
+    }
+
+    return plan;
+}
+
+void Session::HandleNotification(const Aap::ParsedNotification &notification)
+{
+    auto plan = PlanNotification(notification);
+
+    if (plan.failure.has_value()) {
+        CloseTransport();
+        FailSession(*plan.failure);
+        return;
+    }
+
+    if (!plan.outboundPacket.empty()) {
+        if (!WritePacket(plan.outboundPacket, true)) {
+            CloseTransport();
             FailSession(SessionFailureReason::HandshakeSendFailed);
             return;
         }
     }
 
-    if (shouldNotify) {
-        UpdateState(nextState);
+    if (plan.shouldNotify && plan.notifyState.has_value()) {
+        UpdateState(*plan.notifyState);
     }
 }
 
-bool Session::SendHandshake()
+bool Session::SendCurrentHandshakePacket()
 {
-    return WritePacket(
-        std::vector<uint8_t>(
-            Aap::Packets::Connection::kHandshake.begin(),
-            Aap::Packets::Connection::kHandshake.end()),
-        true);
+    HandshakeStep step;
+    {
+        std::lock_guard lock{_mutex};
+        step = _handshakeStep;
+    }
+
+    switch (step) {
+    case HandshakeStep::None:
+        return WritePacket(
+            std::vector<uint8_t>(
+                Aap::Packets::Connection::kHandshake.begin(),
+                Aap::Packets::Connection::kHandshake.end()),
+            true);
+    case HandshakeStep::AwaitingFeaturesAck:
+        return WritePacket(
+            std::vector<uint8_t>(
+                Aap::Packets::Connection::kSetSpecificFeatures.begin(),
+                Aap::Packets::Connection::kSetSpecificFeatures.end()),
+            true);
+    case HandshakeStep::Complete:
+        return true;
+    }
+
+    return false;
 }
 
 bool Session::WritePacket(const std::vector<uint8_t> &packet, bool allowBeforeHandshakeComplete)
@@ -320,7 +347,14 @@ void Session::FailSession(SessionFailureReason reason)
     }
 
     if (callback) {
-        callback(failed, failed.deviceGeneration);
+        InvokeCallback(failed, failed.deviceGeneration);
+    }
+}
+
+void Session::CloseTransport()
+{
+    if (_transport) {
+        _transport->Disconnect();
     }
 }
 
@@ -337,6 +371,40 @@ bool Session::IsHandshakeExpired() const
         return false;
     }
     return std::chrono::steady_clock::now() >= _handshakeDeadline;
+}
+
+bool Session::HandleHandshakeExpiry()
+{
+    if (!IsHandshakeExpired()) {
+        return false;
+    }
+
+    int retries = 0;
+    {
+        std::lock_guard lock{_mutex};
+        if (_handshakeStep == HandshakeStep::Complete) {
+            return false;
+        }
+        retries = _handshakeRetries;
+    }
+
+    if (retries < kHandshakeMaxRetries) {
+        {
+            std::lock_guard lock{_mutex};
+            ++_handshakeRetries;
+            _handshakeDeadline = std::chrono::steady_clock::now() + _handshakeDeadlineDuration;
+        }
+        if (!SendCurrentHandshakePacket()) {
+            CloseTransport();
+            FailSession(SessionFailureReason::HandshakeSendFailed);
+            return true;
+        }
+        return false;
+    }
+
+    CloseTransport();
+    FailSession(SessionFailureReason::HandshakeTimeout);
+    return true;
 }
 
 } // namespace Core::Aacp
