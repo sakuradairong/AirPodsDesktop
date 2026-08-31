@@ -349,7 +349,7 @@ if (WIN32)
     target_include_directories(apd_aacp_bridge PUBLIC "${CMAKE_SOURCE_DIR}/Driver/bridge")
     target_include_directories(apd_aacp_bridge PRIVATE "${CMAKE_SOURCE_DIR}/Driver/shared")
     target_compile_definitions(apd_aacp_bridge PRIVATE APD_AACP_BRIDGE_EXPORTS)
-    target_link_libraries(apd_aacp_bridge PRIVATE setupapi)
+    target_link_libraries(apd_aacp_bridge PRIVATE setupapi cfgmgr32)
     set_target_properties(apd_aacp_bridge PROPERTIES OUTPUT_NAME "apd_aacp_bridge")
     list(APPEND APD_APP_CODE_FILES
         "Source/Resource/Application.manifest"
