@@ -195,7 +195,7 @@ private:
     Model _boundModel{Model::Unknown};
     bool _deviceConnected{false};
     bool _automaticEarDetection{false};
-    bool _aacpEnabled{true};
+    bool _aacpEnabled{false};
     uint64_t _requestedDeviceAddress{0};
     uint64_t _activeAacpGeneration{0};
     std::jthread _deviceLookupThread;

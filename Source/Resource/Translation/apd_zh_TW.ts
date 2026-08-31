@@ -351,10 +351,6 @@ You need to pair your AirPods in Windows Bluetooth Settings first.</source>
         <translation>自動入耳偵測</translation>
     </message>
     <message>
-        <source>Enable AACP driver control</source>
-        <translation>啟用 AACP 驅動控制</translation>
-    </message>
-    <message>
         <source>Low audio latency</source>
         <translation>低音訊延遲</translation>
     </message>
@@ -365,6 +361,10 @@ You need to pair your AirPods in Windows Bluetooth Settings first.</source>
     <message>
         <source>Copyright © 2021-2022 SpriteOvO. All rights reserved.</source>
         <translation>Copyright © 2021-2022 SpriteOvO. 保留一切權利。</translation>
+    </message>
+    <message>
+        <source>Enable AACP driver control (Experimental)</source>
+        <translation type="unfinished"></translation>
     </message>
 </context>
 </TS>

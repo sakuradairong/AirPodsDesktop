@@ -335,10 +335,6 @@ You need to pair your AirPods in Windows Bluetooth Settings first.</source>
         <translation>자동 착용 감지</translation>
     </message>
     <message>
-        <source>Enable AACP driver control</source>
-        <translation>AACP 드라이버 제어 사용</translation>
-    </message>
-    <message>
         <source>Low audio latency</source>
         <translation>낮은 오디오 지연</translation>
     </message>
@@ -365,6 +361,10 @@ You need to pair your AirPods in Windows Bluetooth Settings first.</source>
     <message>
         <source>As icon</source>
         <translation>아이콘으로 표시</translation>
+    </message>
+    <message>
+        <source>Enable AACP driver control (Experimental)</source>
+        <translation type="unfinished"></translation>
     </message>
 </context>
 </TS>

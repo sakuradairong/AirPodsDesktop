@@ -347,10 +347,6 @@ Você precisa emparelhar seus AirPods nas Configurações de Bluetooth do Window
         <translation>Detecção automática de uso</translation>
     </message>
     <message>
-        <source>Enable AACP driver control</source>
-        <translation>Ativar controle do driver AACP</translation>
-    </message>
-    <message>
         <source>Low audio latency</source>
         <translation>Baixa latência de áudio</translation>
     </message>
@@ -365,6 +361,10 @@ Você precisa emparelhar seus AirPods nas Configurações de Bluetooth do Window
     <message>
         <source>Copyright © 2021-2022 SpriteOvO. All rights reserved.</source>
         <translation>Copyright © 2021-2022 SpriteOvO. Todos os direitos reservados.</translation>
+    </message>
+    <message>
+        <source>Enable AACP driver control (Experimental)</source>
+        <translation type="unfinished"></translation>
     </message>
 </context>
 </TS>

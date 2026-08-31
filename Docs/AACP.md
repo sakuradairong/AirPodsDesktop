@@ -51,7 +51,7 @@ When AACP is connected and the model supports noise control:
 
 ## Settings
 
-- `aacp_enabled` (default: true) — attempt AACP session when the bound device connects
+- `aacp_enabled` (default: false) — attempt AACP session when the bound device connects. **Experimental:** requires an unsigned KMDF driver and has not been validated on real hardware.
 
 ## Protocol Reference
 

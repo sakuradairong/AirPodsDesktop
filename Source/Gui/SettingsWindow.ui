@@ -241,7 +241,7 @@
          <item>
           <widget class="QCheckBox" name="cbAacpEnabled">
            <property name="text">
-            <string>Enable AACP driver control</string>
+            <string>Enable AACP driver control (Experimental)</string>
            </property>
           </widget>
          </item>

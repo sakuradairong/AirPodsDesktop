@@ -12,6 +12,10 @@
 
 extern "C" {
 
+APD_AACP_API void ApdAacp_SetLoopbackModeForTesting(bool enabled);
+APD_AACP_API void ApdAacp_SetInterfacePathsForTesting(
+    const wchar_t *const *paths, std::size_t count);
+APD_AACP_API void ApdAacp_SetLoopbackReceiveDelayForTesting(uint32_t delayMs);
 APD_AACP_API void ApdAacp_ClearInterfacePathsForTesting();
 APD_AACP_API void ApdAacp_ResetBridgeTestStateForTesting();
 

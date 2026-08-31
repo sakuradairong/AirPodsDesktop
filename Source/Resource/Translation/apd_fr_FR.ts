@@ -347,10 +347,6 @@ Vous devez d&apos;abord appairer vos AirPods dans les paramètres Bluetooth de W
         <translation>Détection automatique du port</translation>
     </message>
     <message>
-        <source>Enable AACP driver control</source>
-        <translation>Activer le contrôle pilote AACP</translation>
-    </message>
-    <message>
         <source>Low audio latency</source>
         <translation>Faible latence audio</translation>
     </message>
@@ -365,6 +361,10 @@ Vous devez d&apos;abord appairer vos AirPods dans les paramètres Bluetooth de W
     <message>
         <source>Copyright © 2021-2022 SpriteOvO. All rights reserved.</source>
         <translation>Copyright © 2021-2022 SpriteOvO. Tous droits réservés.</translation>
+    </message>
+    <message>
+        <source>Enable AACP driver control (Experimental)</source>
+        <translation type="unfinished"></translation>
     </message>
 </context>
 </TS>

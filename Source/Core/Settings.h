@@ -79,7 +79,7 @@ void SetRepository(std::unique_ptr<Repository> repository);
         Impl::OnApply(&OnApply_tray_icon_battery))                                                 \
     callback(TaskbarStatusBehavior, battery_on_taskbar, {TaskbarStatusBehavior::Disable},          \
         Impl::OnApply(&OnApply_battery_on_taskbar))                                                 \
-    callback(bool, aacp_enabled, {true}, Impl::OnApply(&OnApply_aacp_enabled))
+    callback(bool, aacp_enabled, {false}, Impl::OnApply(&OnApply_aacp_enabled))
 // clang-format on
 
 struct Fields {
