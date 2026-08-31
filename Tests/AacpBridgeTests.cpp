@@ -1,15 +1,12 @@
 #include <chrono>
 #include <future>
+#include <thread>
 #include <vector>
 
 #include <QtTest>
 
-#ifdef APD_OS_WIN
-#    include "../Driver/bridge/apd_aacp_bridge.h"
-#    include "../Driver/bridge/apd_aacp_bridge_test_support.h"
-#endif
-
-#ifdef APD_OS_WIN
+#include "../Driver/bridge/apd_aacp_bridge.h"
+#include "../Driver/bridge/apd_aacp_bridge_test_support.h"
 
 class BridgeTestStateGuard
 {
@@ -21,11 +18,10 @@ public:
 
     ~BridgeTestStateGuard()
     {
+        ApdAacp_Disconnect();
         ApdAacp_ResetBridgeTestStateForTesting();
     }
 };
-
-#endif
 
 class AacpBridgeTests : public QObject
 {
@@ -43,7 +39,6 @@ private Q_SLOTS:
 
 void AacpBridgeTests::LoopbackImmediateReceive()
 {
-#ifdef APD_OS_WIN
     BridgeTestStateGuard guard;
     ApdAacp_SetLoopbackModeForTesting(true);
     ApdAacp_SetLoopbackReceiveDelayForTesting(0);
@@ -58,14 +53,10 @@ void AacpBridgeTests::LoopbackImmediateReceive()
     QCOMPARE(length, 3U);
 
     ApdAacp_Disconnect();
-#else
-    QSKIP("Windows-only bridge test");
-#endif
 }
 
 void AacpBridgeTests::LoopbackTimeoutWhenEmpty()
 {
-#ifdef APD_OS_WIN
     BridgeTestStateGuard guard;
     ApdAacp_SetLoopbackModeForTesting(true);
     ApdAacp_SetLoopbackReceiveDelayForTesting(0);
@@ -80,14 +71,10 @@ void AacpBridgeTests::LoopbackTimeoutWhenEmpty()
     QVERIFY(elapsed.count() < 80);
 
     ApdAacp_Disconnect();
-#else
-    QSKIP("Windows-only bridge test");
-#endif
 }
 
 void AacpBridgeTests::LoopbackCancelReceive()
 {
-#ifdef APD_OS_WIN
     BridgeTestStateGuard guard;
     ApdAacp_SetLoopbackModeForTesting(true);
     ApdAacp_SetLoopbackReceiveDelayForTesting(500);
@@ -110,14 +97,10 @@ void AacpBridgeTests::LoopbackCancelReceive()
     QVERIFY(elapsed.count() < 250);
 
     ApdAacp_Disconnect();
-#else
-    QSKIP("Windows-only bridge test");
-#endif
 }
 
 void AacpBridgeTests::DisconnectWhileReceivePending()
 {
-#ifdef APD_OS_WIN
     BridgeTestStateGuard guard;
     ApdAacp_SetLoopbackModeForTesting(true);
     ApdAacp_SetLoopbackReceiveDelayForTesting(500);
@@ -133,20 +116,15 @@ void AacpBridgeTests::DisconnectWhileReceivePending()
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     ApdAacp_Disconnect();
     QVERIFY(receiveFuture.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
-    const int result = receiveFuture.get();
-    QVERIFY(result == -2 || result == -3);
+    QCOMPARE(receiveFuture.get(), -2);
 
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - start);
     QVERIFY(elapsed.count() < 250);
-#else
-    QSKIP("Windows-only bridge test");
-#endif
 }
 
 void AacpBridgeTests::DelayedLoopbackReceiveAfterTimeout()
 {
-#ifdef APD_OS_WIN
     BridgeTestStateGuard guard;
     ApdAacp_SetLoopbackModeForTesting(true);
     ApdAacp_SetLoopbackReceiveDelayForTesting(0);
@@ -163,14 +141,10 @@ void AacpBridgeTests::DelayedLoopbackReceiveAfterTimeout()
     QCOMPARE(ApdAacp_Receive(buffer.data(), &length, 100), 2);
 
     ApdAacp_Disconnect();
-#else
-    QSKIP("Windows-only bridge test");
-#endif
 }
 
 void AacpBridgeTests::LoopbackTimeoutHonorsConfiguredDelay()
 {
-#ifdef APD_OS_WIN
     BridgeTestStateGuard guard;
     ApdAacp_SetLoopbackModeForTesting(true);
     ApdAacp_SetLoopbackReceiveDelayForTesting(200);
@@ -185,14 +159,10 @@ void AacpBridgeTests::LoopbackTimeoutHonorsConfiguredDelay()
     QVERIFY(elapsed.count() <= 120);
 
     ApdAacp_Disconnect();
-#else
-    QSKIP("Windows-only bridge test");
-#endif
 }
 
 void AacpBridgeTests::CancelThenReconnectDoesNotInheritCancel()
 {
-#ifdef APD_OS_WIN
     BridgeTestStateGuard guard;
     ApdAacp_SetLoopbackModeForTesting(true);
     ApdAacp_SetLoopbackReceiveDelayForTesting(500);
@@ -217,9 +187,6 @@ void AacpBridgeTests::CancelThenReconnectDoesNotInheritCancel()
     std::size_t length = buffer.size();
     QCOMPARE(ApdAacp_Receive(buffer.data(), &length, 100), 2);
     ApdAacp_Disconnect();
-#else
-    QSKIP("Windows-only bridge test");
-#endif
 }
 
 QTEST_GUILESS_MAIN(AacpBridgeTests)

@@ -16,6 +16,7 @@ public:
 
     bool Connect(uint64_t bluetoothAddress) override
     {
+        TransportCallScope scope{this};
         _connectAttempts.fetch_add(1, std::memory_order_relaxed);
         if (!connectResult) {
             return false;
@@ -45,6 +46,7 @@ public:
 
     void Disconnect() override
     {
+        TransportCallScope scope{this};
         _disconnectAttempts.fetch_add(1, std::memory_order_relaxed);
         {
             std::lock_guard lock{_connectMutex};
@@ -87,7 +89,36 @@ public:
         return _disconnectAttempts.load(std::memory_order_relaxed);
     }
 
+    int ActiveTransportCalls() const
+    {
+        return _activeTransportCalls.load(std::memory_order_relaxed);
+    }
+
+    int MaxConcurrentTransportCalls() const
+    {
+        return _maxConcurrentTransportCalls.load(std::memory_order_relaxed);
+    }
+
 private:
+    struct TransportCallScope {
+        BlockingFakeAacpTransport *self{nullptr};
+
+        explicit TransportCallScope(BlockingFakeAacpTransport *owner) : self{owner}
+        {
+            const int active = self->_activeTransportCalls.fetch_add(1) + 1;
+            int observed = self->_maxConcurrentTransportCalls.load();
+            while (active > observed &&
+                   !self->_maxConcurrentTransportCalls.compare_exchange_weak(observed, active))
+            {
+            }
+        }
+
+        ~TransportCallScope()
+        {
+            self->_activeTransportCalls.fetch_sub(1);
+        }
+    };
+
     mutable std::mutex _connectMutex;
     std::condition_variable _connectCv;
     bool _connectGateOpen{false};
@@ -95,4 +126,6 @@ private:
     bool _connectAborted{false};
     std::atomic<int> _connectAttempts{0};
     std::atomic<int> _disconnectAttempts{0};
+    std::atomic<int> _activeTransportCalls{0};
+    std::atomic<int> _maxConcurrentTransportCalls{0};
 };

@@ -85,7 +85,6 @@ private:
     std::jthread _receiveThread;
     std::atomic<bool> _running{false};
     std::atomic<uint64_t> _deviceGeneration{0};
-    std::atomic<uint64_t> _lifecycleGeneration{0};
     HandshakeStep _handshakeStep{HandshakeStep::None};
     int _handshakeRetries{0};
     std::chrono::steady_clock::time_point _handshakeDeadline{};
@@ -103,7 +102,6 @@ private:
     bool IsHandshakeExpired() const;
     bool HandleHandshakeExpiry();
     void StopReceiveThread();
-    void DisconnectTransportIfOwner(uint64_t lifecycleGeneration);
     void ResetSessionFieldsLocked();
 };
 

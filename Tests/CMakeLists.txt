@@ -71,7 +71,7 @@ target_link_libraries(
 )
 
 target_include_directories(AacpSessionTests PRIVATE "${CMAKE_SOURCE_DIR}")
-target_compile_definitions(AacpSessionTests PRIVATE APD_AACP_BRIDGE_TEST_HOOKS)
+target_compile_definitions(AacpSessionTests PRIVATE APD_AACP_BRIDGE_TEST_HOOKS APD_OS_WIN)
 add_test(NAME AacpSessionTests COMMAND AacpSessionTests)
 
 add_executable(
@@ -89,7 +89,7 @@ target_link_libraries(
 )
 
 target_include_directories(AacpBridgeTests PRIVATE "${CMAKE_SOURCE_DIR}")
-target_compile_definitions(AacpBridgeTests PRIVATE APD_AACP_BRIDGE_TEST_HOOKS)
+target_compile_definitions(AacpBridgeTests PRIVATE APD_AACP_BRIDGE_TEST_HOOKS APD_OS_WIN)
 add_test(NAME AacpBridgeTests COMMAND AacpBridgeTests)
 
 add_executable(

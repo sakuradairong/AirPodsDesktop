@@ -33,15 +33,10 @@ void Session::StopReceiveThread()
     }
 
     _receiveThread.request_stop();
-    if (_receiveThread.joinable()) {
+    if (_receiveThread.joinable() &&
+        _receiveThread.get_id() != std::this_thread::get_id())
+    {
         _receiveThread.join();
-    }
-}
-
-void Session::DisconnectTransportIfOwner(uint64_t lifecycleGeneration)
-{
-    if (_transport && lifecycleGeneration == _lifecycleGeneration.load()) {
-        _transport->Disconnect();
     }
 }
 
@@ -54,41 +49,32 @@ void Session::ResetSessionFieldsLocked()
 
 bool Session::Connect(uint64_t bluetoothAddress)
 {
-    uint64_t lifecycleGeneration = 0;
-
-    {
-        std::lock_guard lifecycleLock{_lifecycleMutex};
-        lifecycleGeneration = ++_lifecycleGeneration;
-
-        StopReceiveThread();
-        DisconnectTransportIfOwner(lifecycleGeneration);
-
-        std::lock_guard lock{_mutex};
-        ResetSessionFieldsLocked();
-        _running = false;
-    }
-
-    const bool transportConnected =
-        _transport != nullptr && _transport->Connect(bluetoothAddress);
-
-    const auto deviceGeneration = ++_deviceGeneration;
-
     SessionState notifyState;
     StateCallback callback;
-    bool connectFailed = false;
-    bool superseded = false;
-    bool startReceiveThread = false;
+    uint64_t deviceGeneration = 0;
+    bool success = false;
 
     {
         std::lock_guard lifecycleLock{_lifecycleMutex};
-        std::lock_guard lock{_mutex};
-        if (lifecycleGeneration != _lifecycleGeneration.load()) {
-            superseded = true;
-            connectFailed = true;
+
+        StopReceiveThread();
+        if (_transport) {
+            _transport->Disconnect();
         }
-        else if (!transportConnected) {
+
+        {
+            std::lock_guard lock{_mutex};
+            ResetSessionFieldsLocked();
+            _running = false;
+        }
+
+        const bool transportConnected =
+            _transport != nullptr && _transport->Connect(bluetoothAddress);
+        deviceGeneration = ++_deviceGeneration;
+
+        if (!transportConnected) {
             LOG(Warn, "AACP transport connect failed for address {:#x}", bluetoothAddress);
-            connectFailed = true;
+            std::lock_guard lock{_mutex};
             _state = SessionState{};
             _state.failureReason = SessionFailureReason::ConnectFailed;
             _state.deviceGeneration = deviceGeneration;
@@ -96,22 +82,36 @@ bool Session::Connect(uint64_t bluetoothAddress)
             callback = _onStateChanged;
         }
         else {
-            _connectedAddress = bluetoothAddress;
-            _handshakeStep = HandshakeStep::None;
-            _handshakeRetries = 0;
-            _handshakeDeadline = std::chrono::steady_clock::now() + _handshakeDeadlineDuration;
-            _state = SessionState{};
-            _state.connected = true;
-            _state.deviceGeneration = deviceGeneration;
-            _running = true;
-            startReceiveThread = true;
+            {
+                std::lock_guard lock{_mutex};
+                _connectedAddress = bluetoothAddress;
+                _handshakeStep = HandshakeStep::None;
+                _handshakeRetries = 0;
+                _handshakeDeadline = std::chrono::steady_clock::now() + _handshakeDeadlineDuration;
+                _state = SessionState{};
+                _state.connected = true;
+                _state.deviceGeneration = deviceGeneration;
+                _running = true;
+            }
+
+            if (!SendCurrentHandshakePacket()) {
+                CloseTransport();
+                std::lock_guard lock{_mutex};
+                _state.connected = false;
+                _state.failureReason = SessionFailureReason::HandshakeSendFailed;
+                _running = false;
+                notifyState = _state;
+                callback = _onStateChanged;
+            }
+            else {
+                _receiveThread =
+                    std::jthread{[this](std::stop_token stopToken) { ReceiveLoop(stopToken); }};
+                success = true;
+            }
         }
     }
 
-    if (superseded || connectFailed) {
-        if (transportConnected) {
-            DisconnectTransportIfOwner(lifecycleGeneration);
-        }
+    if (!success) {
         if (callback) {
             InvokeCallback(notifyState, deviceGeneration);
         }
@@ -119,16 +119,6 @@ bool Session::Connect(uint64_t bluetoothAddress)
     }
 
     UpdateState(GetState());
-
-    if (!SendCurrentHandshakePacket()) {
-        CloseTransport();
-        FailSession(SessionFailureReason::HandshakeSendFailed);
-        return false;
-    }
-
-    if (startReceiveThread) {
-        _receiveThread = std::jthread{[this](std::stop_token stopToken) { ReceiveLoop(stopToken); }};
-    }
     return true;
 }
 
@@ -140,7 +130,6 @@ void Session::Disconnect()
 
     {
         std::lock_guard lifecycleLock{_lifecycleMutex};
-        ++_lifecycleGeneration;
 
         StopReceiveThread();
         if (_transport) {

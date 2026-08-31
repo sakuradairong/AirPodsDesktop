@@ -35,25 +35,17 @@ struct ReceiveScript {
 class ScriptIoPort
 {
 public:
-    std::deque<ReceiveScript> receiveScripts;
-    std::vector<std::string> callLog;
+    ApdAacpBridge::Io::Port port{};
+
     std::atomic<int> deviceIoReceiveCount{0};
     std::atomic<int> cancelIoExCount{0};
     std::atomic<int> getOverlappedResultCount{0};
+    std::atomic<int> getOverlappedResultWaitTrueCount{0};
     std::atomic<int> closeHandleCount{0};
-    std::atomic<bool> asyncHandleClosedBeforeFinalize{false};
+    std::atomic<int> pendingOperationCount{0};
+    std::atomic<bool> bufferAliveDuringDrain{false};
     std::atomic<bool> waitEntered{false};
-
-    std::mutex waitMutex;
-    std::condition_variable waitCv;
-    bool releaseWait{false};
-    bool blockWait{false};
-
-    DWORD injectedLastError{0};
-    void *lastReceiveBuffer{nullptr};
-    ReceiveScript activeScript{};
-
-    ApdAacpBridge::Io::Port port{};
+    std::atomic<bool> receiveStartBlocked{false};
 
     ScriptIoPort()
     {
@@ -61,13 +53,8 @@ public:
             return reinterpret_cast<HANDLE>(1);
         };
         port.closeHandle = [this](HANDLE handle) {
-            callLog.push_back("CloseHandle");
+            AppendCallLog(handle == reinterpret_cast<HANDLE>(2) ? "CloseEvent" : "CloseHandle");
             ++closeHandleCount;
-            if (handle == reinterpret_cast<HANDLE>(1)) {
-                if (getOverlappedResultCount.load() == 0) {
-                    asyncHandleClosedBeforeFinalize.store(true);
-                }
-            }
             return TRUE;
         };
         port.createEventW = [](LPSECURITY_ATTRIBUTES, BOOL, BOOL, LPCWSTR) {
@@ -75,49 +62,80 @@ public:
         };
         port.resetEvent = [](HANDLE) { return TRUE; };
         port.sleep = [](DWORD) {};
-        port.getLastError = [this]() { return injectedLastError; };
+        port.getLastError = [this]() {
+            std::lock_guard lock{stateMutex_};
+            return injectedLastError_;
+        };
         port.cancelIoEx = [this](HANDLE, LPOVERLAPPED) {
-            callLog.push_back("CancelIoEx");
+            AppendCallLog("CancelIoEx");
             ++cancelIoExCount;
             {
-                std::lock_guard lock{waitMutex};
-                releaseWait = true;
+                std::lock_guard lock{waitMutex_};
+                releaseWait_ = true;
             }
-            waitCv.notify_all();
+            waitCv_.notify_all();
             return TRUE;
         };
         port.waitForSingleObject = [this](HANDLE, DWORD) -> DWORD {
-            callLog.push_back("WaitForSingleObject");
+            AppendCallLog("WaitForSingleObject");
             waitEntered.store(true);
-            std::unique_lock lock{waitMutex};
-            if (blockWait) {
-                waitCv.wait(lock, [this]() { return releaseWait; });
+            std::unique_lock lock{waitMutex_};
+            if (blockWait_) {
+                waitCv_.wait(lock, [this]() { return releaseWait_; });
             }
-            return activeScript.waitResult;
+            ReceiveScript script;
+            {
+                std::lock_guard stateLock{stateMutex_};
+                script = activeScript_;
+            }
+            return script.waitResult;
         };
-        port.getOverlappedResult = [this](HANDLE, LPOVERLAPPED, LPDWORD bytesTransferred, BOOL) {
-            callLog.push_back("GetOverlappedResult");
+        port.getOverlappedResult =
+            [this](HANDLE, LPOVERLAPPED, LPDWORD bytesTransferred, BOOL wait) {
+            AppendCallLog("GetOverlappedResult");
             ++getOverlappedResultCount;
-            if (activeScript.overlappedSuccess) {
-                *bytesTransferred = activeScript.overlappedBytes;
-                if (lastReceiveBuffer != nullptr && activeScript.overlappedBytes > 0) {
-                    auto *out = static_cast<uint8_t *>(lastReceiveBuffer);
-                    for (DWORD i = 0; i < activeScript.overlappedBytes && i < activeScript.payload.size();
+            if (wait) {
+                ++getOverlappedResultWaitTrueCount;
+            }
+            bufferAliveDuringDrain.store(true);
+
+            ReceiveScript script;
+            void *receiveBuffer = nullptr;
+            {
+                std::lock_guard lock{stateMutex_};
+                script = activeScript_;
+                receiveBuffer = lastReceiveBuffer_;
+            }
+
+            if (script.overlappedSuccess) {
+                *bytesTransferred = script.overlappedBytes;
+                if (receiveBuffer != nullptr && script.overlappedBytes > 0) {
+                    auto *out = static_cast<uint8_t *>(receiveBuffer);
+                    for (DWORD i = 0; i < script.overlappedBytes && i < script.payload.size();
                          ++i)
-                    {
-                        out[i] = activeScript.payload[i];
+                        out[i] = script.payload[i];
                     }
+                }
+                if (pendingOperationCount.load() > 0) {
+                    --pendingOperationCount;
                 }
                 return TRUE;
             }
-            injectedLastError = activeScript.overlappedError;
+
+            {
+                std::lock_guard lock{stateMutex_};
+                injectedLastError_ = script.overlappedError;
+            }
+            if (pendingOperationCount.load() > 0) {
+                --pendingOperationCount;
+            }
             return FALSE;
         };
         port.deviceIoControl = [this](
                                   HANDLE, DWORD ioControlCode, LPVOID, DWORD, LPVOID outBuffer,
-                                  DWORD outBufferSize, LPDWORD bytesReturned, LPOVERLAPPED overlapped) {
-            callLog.push_back("DeviceIoControl");
+                                  DWORD outBufferSize, LPDWORD bytesReturned, LPOVERLAPPED) {
             if (ioControlCode == IOCTL_APD_AACP_GET_STATUS) {
+                AppendCallLog("DeviceIoControl:Status");
                 auto *status = static_cast<APD_AACP_STATUS *>(outBuffer);
                 status->AbiVersion = APD_AACP_ABI_VERSION;
                 status->StructureSize = sizeof(APD_AACP_STATUS);
@@ -126,54 +144,201 @@ public:
                 *bytesReturned = sizeof(APD_AACP_STATUS);
                 return TRUE;
             }
-            if (ioControlCode == IOCTL_APD_AACP_CONNECT || ioControlCode == IOCTL_APD_AACP_DISCONNECT ||
-                ioControlCode == IOCTL_APD_AACP_SEND)
-            {
+            if (ioControlCode == IOCTL_APD_AACP_CONNECT) {
+                AppendCallLog("DeviceIoControl:Connect");
+                return TRUE;
+            }
+            if (ioControlCode == IOCTL_APD_AACP_DISCONNECT) {
+                AppendCallLog("DeviceIoControl:Disconnect");
+                return TRUE;
+            }
+            if (ioControlCode == IOCTL_APD_AACP_SEND) {
+                AppendCallLog("DeviceIoControl:Send");
                 return TRUE;
             }
             if (ioControlCode == IOCTL_APD_AACP_RECEIVE) {
+                AppendCallLog("DeviceIoControl:Receive");
                 ++deviceIoReceiveCount;
-                activeScript = ReceiveScript{};
-                if (!receiveScripts.empty()) {
-                    activeScript = receiveScripts.front();
-                    receiveScripts.pop_front();
+
+                {
+                    std::unique_lock startLock{receiveStartMutex_};
+                    receiveStartCv_.wait(startLock, [this]() { return !blockReceiveStart_; });
+                    receiveStartBlocked_.store(false);
+                    receiveStartCv_.notify_all();
                 }
-                lastReceiveBuffer = outBuffer;
-                if (activeScript.immediateSuccess && !activeScript.pending) {
-                    if (outBuffer != nullptr && outBufferSize >= activeScript.immediateBytes) {
-                        for (DWORD i = 0; i < activeScript.immediateBytes && i < activeScript.payload.size();
+
+                {
+                    std::lock_guard lock{stateMutex_};
+                    activeScript_ = ReceiveScript{};
+                    if (!receiveScripts_.empty()) {
+                        activeScript_ = receiveScripts_.front();
+                        receiveScripts_.pop_front();
+                    }
+                    lastReceiveBuffer_ = outBuffer;
+                }
+
+                ReceiveScript script;
+                {
+                    std::lock_guard lock{stateMutex_};
+                    script = activeScript_;
+                }
+
+                if (script.immediateSuccess && !script.pending) {
+                    if (outBuffer != nullptr && outBufferSize >= script.immediateBytes) {
+                        for (DWORD i = 0; i < script.immediateBytes && i < script.payload.size();
                              ++i)
                         {
-                            static_cast<uint8_t *>(outBuffer)[i] = activeScript.payload[i];
+                            static_cast<uint8_t *>(outBuffer)[i] = script.payload[i];
                         }
-                        *bytesReturned = activeScript.immediateBytes;
+                        *bytesReturned = script.immediateBytes;
                     }
                     else {
                         *bytesReturned = 0;
                     }
                     return TRUE;
                 }
-                if (activeScript.pending) {
-                    injectedLastError = activeScript.startError;
+                if (script.pending) {
+                    {
+                        std::lock_guard lock{stateMutex_};
+                        injectedLastError_ = script.startError;
+                    }
+                    ++pendingOperationCount;
                     return FALSE;
                 }
-                injectedLastError = activeScript.startError;
+                {
+                    std::lock_guard lock{stateMutex_};
+                    injectedLastError_ = script.startError;
+                }
                 return FALSE;
             }
             return FALSE;
         };
-        ApdAacpBridge::Io::SetPortForTesting(&port);
     }
 
-    ~ScriptIoPort()
+    void PushReceiveScript(ReceiveScript script)
     {
+        std::lock_guard lock{stateMutex_};
+        receiveScripts_.push_back(std::move(script));
+    }
+
+    void SetInjectedLastError(DWORD error)
+    {
+        std::lock_guard lock{stateMutex_};
+        injectedLastError_ = error;
+    }
+
+    void SetBlockWait(bool block)
+    {
+        std::lock_guard lock{waitMutex_};
+        blockWait_ = block;
+        releaseWait_ = false;
+    }
+
+    void ReleaseWait()
+    {
+        {
+            std::lock_guard lock{waitMutex_};
+            releaseWait_ = true;
+        }
+        waitCv_.notify_all();
+    }
+
+    void SetBlockReceiveStart(bool block)
+    {
+        {
+            std::lock_guard lock{receiveStartMutex_};
+            blockReceiveStart_ = block;
+        }
+        if (block) {
+            receiveStartBlocked_.store(true);
+        }
+    }
+
+    void ReleaseReceiveStart()
+    {
+        {
+            std::lock_guard lock{receiveStartMutex_};
+            blockReceiveStart_ = false;
+        }
+        receiveStartCv_.notify_all();
+    }
+
+    bool IsReceiveStartBlocked() const
+    {
+        return receiveStartBlocked_.load();
+    }
+
+    std::vector<std::string> CallLogSnapshot() const
+    {
+        std::lock_guard lock{logMutex_};
+        return callLog_;
+    }
+
+    bool CallLogContainsSubsequence(const std::vector<std::string> &entries) const
+    {
+        const auto log = CallLogSnapshot();
+        std::size_t index = 0;
+        for (const auto &entry : log) {
+            if (entry == entries[index]) {
+                ++index;
+                if (index == entries.size()) {
+                    return true;
+                }
+            }
+        }
+        return entries.empty();
+    }
+
+private:
+    void AppendCallLog(const std::string &entry)
+    {
+        std::lock_guard lock{logMutex_};
+        callLog_.push_back(entry);
+    }
+
+    mutable std::mutex logMutex_;
+    std::vector<std::string> callLog_;
+
+    mutable std::mutex stateMutex_;
+    std::deque<ReceiveScript> receiveScripts_;
+    ReceiveScript activeScript_{};
+    DWORD injectedLastError_{0};
+    void *lastReceiveBuffer_{nullptr};
+    std::mutex receiveStartMutex_;
+    bool blockReceiveStart_{false};
+    std::condition_variable receiveStartCv_;
+
+    std::mutex waitMutex_;
+    std::condition_variable waitCv_;
+    bool blockWait_{false};
+    bool releaseWait_{false};
+};
+
+class ScopedBridgeIoEnvironment
+{
+public:
+    ScopedBridgeIoEnvironment()
+    {
+        ApdAacpBridge::Io::SetPortForTesting(&script_.port);
+        ApdAacp_ResetBridgeTestStateForTesting();
+        const wchar_t *path = L"\\\\.\\ApdAacpTest0";
+        ApdAacp_SetInterfacePathsForTesting(&path, 1);
+    }
+
+    ~ScopedBridgeIoEnvironment()
+    {
+        ApdAacp_Disconnect();
+        ApdAacp_ResetBridgeTestStateForTesting();
         ApdAacpBridge::Io::ResetPortForTesting();
     }
 
-    void ConnectBridge(uint64_t address = 0x1234)
+    ScriptIoPort &io()
     {
-        const wchar_t *path = L"\\\\.\\ApdAacpTest0";
-        ApdAacp_SetInterfacePathsForTesting(&path, 1);
+        return script_;
+    }
+
+    void Connect(uint64_t address = 0x1234)
+    {
         QVERIFY(ApdAacp_Connect(address));
     }
 
@@ -182,31 +347,21 @@ public:
         std::size_t length = buffer.size();
         return ApdAacp_Receive(buffer.data(), &length, timeoutMs);
     }
+
+private:
+    ScriptIoPort script_;
 };
 
-class BridgeIoTestStateGuard
-{
-public:
-    BridgeIoTestStateGuard()
-    {
-        ApdAacp_ResetBridgeTestStateForTesting();
-    }
-
-    ~BridgeIoTestStateGuard()
-    {
-        ApdAacp_ResetBridgeTestStateForTesting();
-    }
-};
-
-void WaitUntil(const std::function<bool()> &predicate, std::chrono::milliseconds timeout)
+bool WaitUntil(const std::function<bool()> &predicate, std::chrono::milliseconds timeout)
 {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (std::chrono::steady_clock::now() < deadline) {
         if (predicate()) {
-            return;
+            return true;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+    return false;
 }
 
 } // namespace
@@ -233,357 +388,389 @@ private Q_SLOTS:
     void HandleIsNotClosedBeforeDrain();
     void ExactlyOneFinalizePerOperation();
     void NoPendingOperationAfterReceiveReturns();
+    void StartCancelRace();
+    void EpochRace();
 };
 
 void AacpBridgeIoTests::ImmediateReceiveCompletion()
 {
-    BridgeIoTestStateGuard guard;
-    ScriptIoPort script;
+    ScopedBridgeIoEnvironment env;
+    auto &script = env.io();
     ReceiveScript plan;
     plan.pending = false;
     plan.immediateBytes = 4;
-    script.receiveScripts.push_back(plan);
-    script.ConnectBridge();
+    script.PushReceiveScript(plan);
+    env.Connect();
 
     std::vector<uint8_t> buffer(16, 0);
-    QCOMPARE(script.Receive(buffer, 100), 4);
+    QCOMPARE(env.Receive(buffer, 100), 4);
     QCOMPARE(script.deviceIoReceiveCount.load(), 1);
     QCOMPARE(script.getOverlappedResultCount.load(), 0);
-    ApdAacp_Disconnect();
+    QCOMPARE(script.pendingOperationCount.load(), 0);
 }
 
 void AacpBridgeIoTests::PendingReceiveCompletes()
 {
-    BridgeIoTestStateGuard guard;
-    ScriptIoPort script;
+    ScopedBridgeIoEnvironment env;
+    auto &script = env.io();
     ReceiveScript plan;
     plan.pending = true;
     plan.waitResult = WAIT_OBJECT_0;
     plan.overlappedSuccess = true;
     plan.overlappedBytes = 4;
-    script.receiveScripts.push_back(plan);
-    script.ConnectBridge();
+    script.PushReceiveScript(plan);
+    env.Connect();
 
     std::vector<uint8_t> buffer(16, 0);
-    QCOMPARE(script.Receive(buffer, 100), 4);
+    QCOMPARE(env.Receive(buffer, 100), 4);
     QCOMPARE(script.getOverlappedResultCount.load(), 1);
+    QCOMPARE(script.getOverlappedResultWaitTrueCount.load(), 1);
     QCOMPARE(script.cancelIoExCount.load(), 0);
-    ApdAacp_Disconnect();
+    QCOMPARE(script.pendingOperationCount.load(), 0);
 }
 
 void AacpBridgeIoTests::TimeoutCancelsAndDrains()
 {
-    BridgeIoTestStateGuard guard;
-    ScriptIoPort script;
+    ScopedBridgeIoEnvironment env;
+    auto &script = env.io();
     ReceiveScript plan;
     plan.pending = true;
     plan.waitResult = WAIT_TIMEOUT;
     plan.overlappedSuccess = false;
     plan.overlappedError = ERROR_OPERATION_ABORTED;
-    script.receiveScripts.push_back(plan);
-    script.ConnectBridge();
+    script.PushReceiveScript(plan);
+    env.Connect();
 
     std::vector<uint8_t> buffer(16, 0);
-    QCOMPARE(script.Receive(buffer, 20), 0);
+    QCOMPARE(env.Receive(buffer, 20), 0);
     QCOMPARE(script.cancelIoExCount.load(), 1);
     QCOMPARE(script.getOverlappedResultCount.load(), 1);
-    ApdAacp_Disconnect();
+    QCOMPARE(script.getOverlappedResultWaitTrueCount.load(), 1);
+    QVERIFY(script.CallLogContainsSubsequence({"CancelIoEx", "GetOverlappedResult"}));
+    QCOMPARE(script.pendingOperationCount.load(), 0);
 }
 
 void AacpBridgeIoTests::ExternalCancelReturnsCancelled()
 {
-    BridgeIoTestStateGuard guard;
-    ScriptIoPort script;
+    ScopedBridgeIoEnvironment env;
+    auto &script = env.io();
     ReceiveScript plan;
     plan.pending = true;
     plan.waitResult = WAIT_OBJECT_0;
     plan.overlappedSuccess = false;
     plan.overlappedError = ERROR_OPERATION_ABORTED;
-    script.blockWait = true;
-    script.receiveScripts.push_back(plan);
-    script.ConnectBridge();
+    script.SetBlockWait(true);
+    script.PushReceiveScript(plan);
+    env.Connect();
 
-    auto receiveFuture = std::async(std::launch::async, [&script]() {
+    auto receiveFuture = std::async(std::launch::async, [&env]() {
         std::vector<uint8_t> buffer(16, 0);
-        return script.Receive(buffer, 1000);
+        return env.Receive(buffer, 1000);
     });
-    WaitUntil([&script]() { return script.waitEntered.load(); }, std::chrono::milliseconds(500));
+    QVERIFY2(
+        WaitUntil([&script]() { return script.waitEntered.load(); },
+                  std::chrono::milliseconds(500)),
+        "receive did not enter wait");
     ApdAacp_CancelReceive();
-    {
-        std::lock_guard lock{script.waitMutex};
-        script.releaseWait = true;
-    }
-    script.waitCv.notify_all();
+    script.ReleaseWait();
     QVERIFY(receiveFuture.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
     QCOMPARE(receiveFuture.get(), -3);
     QCOMPARE(script.getOverlappedResultCount.load(), 1);
-    ApdAacp_Disconnect();
+    QCOMPARE(script.pendingOperationCount.load(), 0);
 }
 
 void AacpBridgeIoTests::DisconnectReturnsRemoteDisconnect()
 {
-    BridgeIoTestStateGuard guard;
-    ScriptIoPort script;
+    ScopedBridgeIoEnvironment env;
+    auto &script = env.io();
     ReceiveScript plan;
     plan.pending = true;
     plan.waitResult = WAIT_OBJECT_0;
     plan.overlappedSuccess = false;
     plan.overlappedError = ERROR_OPERATION_ABORTED;
-    script.blockWait = true;
-    script.receiveScripts.push_back(plan);
-    script.ConnectBridge();
+    script.SetBlockWait(true);
+    script.PushReceiveScript(plan);
+    env.Connect();
 
-    auto receiveFuture = std::async(std::launch::async, [&script]() {
+    auto receiveFuture = std::async(std::launch::async, [&env]() {
         std::vector<uint8_t> buffer(16, 0);
-        return script.Receive(buffer, 2000);
+        return env.Receive(buffer, 2000);
     });
-    WaitUntil([&script]() { return script.waitEntered.load(); }, std::chrono::milliseconds(500));
+    QVERIFY2(
+        WaitUntil([&script]() { return script.waitEntered.load(); },
+                  std::chrono::milliseconds(500)),
+        "receive did not enter wait");
     ApdAacp_Disconnect();
-    {
-        std::lock_guard lock{script.waitMutex};
-        script.releaseWait = true;
-    }
-    script.waitCv.notify_all();
+    script.ReleaseWait();
     QVERIFY(receiveFuture.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
     QCOMPARE(receiveFuture.get(), -2);
     QCOMPARE(script.cancelIoExCount.load(), 1);
-    ApdAacp_Disconnect();
+    QCOMPARE(script.getOverlappedResultCount.load(), 1);
+    QCOMPARE(script.pendingOperationCount.load(), 0);
 }
 
 void AacpBridgeIoTests::ImmediateDeviceNotConnected()
 {
-    BridgeIoTestStateGuard guard;
-    ScriptIoPort script;
+    ScopedBridgeIoEnvironment env;
+    auto &script = env.io();
     ReceiveScript plan;
     plan.immediateSuccess = false;
     plan.pending = false;
     plan.startError = ERROR_DEVICE_NOT_CONNECTED;
-    script.injectedLastError = ERROR_DEVICE_NOT_CONNECTED;
-    script.receiveScripts.push_back(plan);
-    script.ConnectBridge();
+    script.SetInjectedLastError(ERROR_DEVICE_NOT_CONNECTED);
+    script.PushReceiveScript(plan);
+    env.Connect();
 
     std::vector<uint8_t> buffer(16, 0);
-    QCOMPARE(script.Receive(buffer, 100), -2);
+    QCOMPARE(env.Receive(buffer, 100), -2);
     QCOMPARE(script.getOverlappedResultCount.load(), 0);
-    ApdAacp_Disconnect();
+    QCOMPARE(script.pendingOperationCount.load(), 0);
 }
 
 void AacpBridgeIoTests::ImmediateGenericIoError()
 {
-    BridgeIoTestStateGuard guard;
-    ScriptIoPort script;
+    ScopedBridgeIoEnvironment env;
+    auto &script = env.io();
     ReceiveScript plan;
     plan.immediateSuccess = false;
     plan.pending = false;
     plan.startError = ERROR_GEN_FAILURE;
-    script.injectedLastError = ERROR_GEN_FAILURE;
-    script.receiveScripts.push_back(plan);
-    script.ConnectBridge();
+    script.SetInjectedLastError(ERROR_GEN_FAILURE);
+    script.PushReceiveScript(plan);
+    env.Connect();
 
     std::vector<uint8_t> buffer(16, 0);
-    QCOMPARE(script.Receive(buffer, 100), -1);
-    ApdAacp_Disconnect();
+    QCOMPARE(env.Receive(buffer, 100), -1);
+    QCOMPARE(script.pendingOperationCount.load(), 0);
 }
 
 void AacpBridgeIoTests::WaitFailedCancelsAndDrains()
 {
-    BridgeIoTestStateGuard guard;
-    ScriptIoPort script;
+    ScopedBridgeIoEnvironment env;
+    auto &script = env.io();
     ReceiveScript plan;
     plan.pending = true;
     plan.waitResult = WAIT_FAILED;
     plan.overlappedSuccess = false;
     plan.overlappedError = ERROR_OPERATION_ABORTED;
-    script.receiveScripts.push_back(plan);
-    script.ConnectBridge();
+    script.PushReceiveScript(plan);
+    env.Connect();
 
     std::vector<uint8_t> buffer(16, 0);
-    QCOMPARE(script.Receive(buffer, 100), -1);
+    QCOMPARE(env.Receive(buffer, 100), -1);
     QCOMPARE(script.cancelIoExCount.load(), 1);
     QCOMPARE(script.getOverlappedResultCount.load(), 1);
-    ApdAacp_Disconnect();
+    QCOMPARE(script.getOverlappedResultWaitTrueCount.load(), 1);
+    QCOMPARE(script.pendingOperationCount.load(), 0);
 }
 
 void AacpBridgeIoTests::OverlappedResultOperationAborted()
 {
-    BridgeIoTestStateGuard guard;
-    ScriptIoPort script;
+    ScopedBridgeIoEnvironment env;
+    auto &script = env.io();
     ReceiveScript plan;
     plan.pending = true;
     plan.waitResult = WAIT_OBJECT_0;
     plan.overlappedSuccess = false;
     plan.overlappedError = ERROR_OPERATION_ABORTED;
-    script.blockWait = true;
-    script.receiveScripts.push_back(plan);
-    script.ConnectBridge();
+    script.SetBlockWait(true);
+    script.PushReceiveScript(plan);
+    env.Connect();
 
-    auto receiveFuture = std::async(std::launch::async, [&script]() {
+    auto receiveFuture = std::async(std::launch::async, [&env]() {
         std::vector<uint8_t> buffer(16, 0);
-        return script.Receive(buffer, 1000);
+        return env.Receive(buffer, 1000);
     });
-    WaitUntil([&script]() { return script.waitEntered.load(); }, std::chrono::milliseconds(500));
+    QVERIFY2(
+        WaitUntil([&script]() { return script.waitEntered.load(); },
+                  std::chrono::milliseconds(500)),
+        "receive did not enter wait");
     ApdAacp_CancelReceive();
-    {
-        std::lock_guard lock{script.waitMutex};
-        script.releaseWait = true;
-    }
-    script.waitCv.notify_all();
+    script.ReleaseWait();
     QVERIFY(receiveFuture.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
     QCOMPARE(receiveFuture.get(), -3);
-    ApdAacp_Disconnect();
+    QCOMPARE(script.pendingOperationCount.load(), 0);
 }
 
 void AacpBridgeIoTests::OverlappedResultGenericError()
 {
-    BridgeIoTestStateGuard guard;
-    ScriptIoPort script;
+    ScopedBridgeIoEnvironment env;
+    auto &script = env.io();
     ReceiveScript plan;
     plan.pending = true;
     plan.waitResult = WAIT_OBJECT_0;
     plan.overlappedSuccess = false;
     plan.overlappedError = ERROR_GEN_FAILURE;
-    script.receiveScripts.push_back(plan);
-    script.ConnectBridge();
+    script.PushReceiveScript(plan);
+    env.Connect();
 
     std::vector<uint8_t> buffer(16, 0);
-    QCOMPARE(script.Receive(buffer, 100), -1);
-    ApdAacp_Disconnect();
+    QCOMPARE(env.Receive(buffer, 100), -1);
+    QCOMPARE(script.pendingOperationCount.load(), 0);
 }
 
 void AacpBridgeIoTests::CompletionWinsTimeoutRace()
 {
-    BridgeIoTestStateGuard guard;
-    ScriptIoPort script;
+    ScopedBridgeIoEnvironment env;
+    auto &script = env.io();
     ReceiveScript plan;
     plan.pending = true;
-    plan.waitResult = WAIT_OBJECT_0;
+    plan.waitResult = WAIT_TIMEOUT;
     plan.overlappedSuccess = true;
     plan.overlappedBytes = 4;
-    script.receiveScripts.push_back(plan);
-    script.ConnectBridge();
+    plan.payload = {0x0A, 0x0B, 0x0C, 0x0D};
+    script.PushReceiveScript(plan);
+    env.Connect();
 
     std::vector<uint8_t> buffer(16, 0);
-    QCOMPARE(script.Receive(buffer, 5), 4);
-    QCOMPARE(script.cancelIoExCount.load(), 0);
-    ApdAacp_Disconnect();
+    QCOMPARE(env.Receive(buffer, 5), 4);
+    QCOMPARE(script.cancelIoExCount.load(), 1);
+    QCOMPARE(script.getOverlappedResultCount.load(), 1);
+    QCOMPARE(script.getOverlappedResultWaitTrueCount.load(), 1);
+    QVERIFY(script.CallLogContainsSubsequence({"CancelIoEx", "GetOverlappedResult"}));
+    QCOMPARE(buffer[0], static_cast<uint8_t>(0x0A));
+    QCOMPARE(script.pendingOperationCount.load(), 0);
 }
 
 void AacpBridgeIoTests::ConcurrentReceiveIsRejected()
 {
-    BridgeIoTestStateGuard guard;
-    ScriptIoPort script;
+    ScopedBridgeIoEnvironment env;
+    auto &script = env.io();
     ReceiveScript plan;
     plan.pending = true;
     plan.waitResult = WAIT_OBJECT_0;
-    script.blockWait = true;
-    script.receiveScripts.push_back(plan);
-    script.ConnectBridge();
+    script.SetBlockWait(true);
+    script.PushReceiveScript(plan);
+    env.Connect();
 
-    auto receiveFuture = std::async(std::launch::async, [&script]() {
+    auto receiveFuture = std::async(std::launch::async, [&env]() {
         std::vector<uint8_t> buffer(16, 0);
-        return script.Receive(buffer, 2000);
+        return env.Receive(buffer, 2000);
     });
-    WaitUntil([&script]() { return script.waitEntered.load(); }, std::chrono::milliseconds(500));
+    QVERIFY2(
+        WaitUntil([&script]() { return script.waitEntered.load(); },
+                  std::chrono::milliseconds(500)),
+        "receive did not enter wait");
 
     std::vector<uint8_t> buffer(16, 0);
-    QCOMPARE(script.Receive(buffer, 100), -1);
+    QCOMPARE(env.Receive(buffer, 100), -1);
 
-    {
-        std::lock_guard lock{script.waitMutex};
-        script.releaseWait = true;
-    }
-    script.waitCv.notify_all();
+    script.ReleaseWait();
     receiveFuture.wait();
-    ApdAacp_Disconnect();
+    QCOMPARE(script.pendingOperationCount.load(), 0);
 }
 
 void AacpBridgeIoTests::DisconnectThenReconnectRejectsOldEpoch()
 {
-    BridgeIoTestStateGuard guard;
-    ScriptIoPort script;
+    ScopedBridgeIoEnvironment env;
+    auto &script = env.io();
     ReceiveScript plan;
     plan.pending = true;
     plan.waitResult = WAIT_OBJECT_0;
     plan.overlappedSuccess = true;
     plan.overlappedBytes = 4;
-    script.blockWait = true;
-    script.receiveScripts.push_back(plan);
-    script.ConnectBridge();
+    plan.payload = {0xDE, 0xAD, 0xBE, 0xEF};
+    script.SetBlockWait(true);
+    script.PushReceiveScript(plan);
+    env.Connect();
 
-    auto receiveFuture = std::async(std::launch::async, [&script]() {
-        std::vector<uint8_t> buffer(16, 0);
-        return script.Receive(buffer, 5000);
+    std::vector<uint8_t> buffer(16, 0xCC);
+    auto receiveFuture = std::async(std::launch::async, [&env, &buffer]() {
+        return env.Receive(buffer, 5000);
     });
-    WaitUntil([&script]() { return script.waitEntered.load(); }, std::chrono::milliseconds(500));
+    QVERIFY2(
+        WaitUntil([&script]() { return script.waitEntered.load(); },
+                  std::chrono::milliseconds(500)),
+        "receive did not enter wait");
     ApdAacp_Disconnect();
-    {
-        std::lock_guard lock{script.waitMutex};
-        script.releaseWait = true;
-    }
-    script.waitCv.notify_all();
+    script.ReleaseWait();
     QVERIFY(receiveFuture.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
     QCOMPARE(receiveFuture.get(), -2);
-    script.ConnectBridge(0x5678);
-    ApdAacp_Disconnect();
+    QCOMPARE(script.getOverlappedResultCount.load(), 1);
+    QCOMPARE(script.getOverlappedResultWaitTrueCount.load(), 1);
+    for (const auto byte : buffer) {
+        QCOMPARE(byte, static_cast<uint8_t>(0xCC));
+    }
+    env.Connect(0x5678);
+    QCOMPARE(script.pendingOperationCount.load(), 0);
 }
 
 void AacpBridgeIoTests::BufferLivesUntilFinalDrain()
 {
-    BridgeIoTestStateGuard guard;
-    ScriptIoPort script;
+    ScopedBridgeIoEnvironment env;
+    auto &script = env.io();
     ReceiveScript plan;
     plan.pending = true;
     plan.waitResult = WAIT_OBJECT_0;
     plan.overlappedSuccess = true;
     plan.overlappedBytes = 4;
-    script.receiveScripts.push_back(plan);
-    script.ConnectBridge();
+    script.PushReceiveScript(plan);
+    env.Connect();
 
     std::vector<uint8_t> buffer(16, 0);
-    QCOMPARE(script.Receive(buffer, 100), 4);
-    QVERIFY(script.lastReceiveBuffer != nullptr);
-    ApdAacp_Disconnect();
+    QCOMPARE(env.Receive(buffer, 100), 4);
+    QVERIFY(script.bufferAliveDuringDrain.load());
+    QVERIFY(script.CallLogContainsSubsequence({"GetOverlappedResult", "CloseEvent"}));
+    QCOMPARE(script.pendingOperationCount.load(), 0);
 }
 
 void AacpBridgeIoTests::HandleIsNotClosedBeforeDrain()
 {
-    BridgeIoTestStateGuard guard;
-    ScriptIoPort script;
-    ReceiveScript plan;
-    plan.pending = true;
-    plan.waitResult = WAIT_OBJECT_0;
-    plan.overlappedSuccess = true;
-    script.receiveScripts.push_back(plan);
-    script.ConnectBridge();
-
-    std::vector<uint8_t> buffer(16, 0);
-    script.Receive(buffer, 100);
-    QVERIFY(!script.asyncHandleClosedBeforeFinalize.load());
-    ApdAacp_Disconnect();
-}
-
-void AacpBridgeIoTests::ExactlyOneFinalizePerOperation()
-{
-    BridgeIoTestStateGuard guard;
-    ScriptIoPort script;
+    ScopedBridgeIoEnvironment env;
+    auto &script = env.io();
     ReceiveScript plan;
     plan.pending = true;
     plan.waitResult = WAIT_TIMEOUT;
     plan.overlappedSuccess = false;
     plan.overlappedError = ERROR_OPERATION_ABORTED;
-    script.receiveScripts.push_back(plan);
-    script.ConnectBridge();
+    script.PushReceiveScript(plan);
+    env.Connect();
 
     std::vector<uint8_t> buffer(16, 0);
-    script.Receive(buffer, 20);
+    env.Receive(buffer, 20);
+    QVERIFY(script.CallLogContainsSubsequence(
+        {"CancelIoEx", "GetOverlappedResult", "CloseEvent"}));
+    QCOMPARE(script.pendingOperationCount.load(), 0);
+}
+
+void AacpBridgeIoTests::ExactlyOneFinalizePerOperation()
+{
+    ScopedBridgeIoEnvironment env;
+    auto &script = env.io();
+    ReceiveScript plan;
+    plan.pending = true;
+    plan.waitResult = WAIT_OBJECT_0;
+    plan.overlappedSuccess = false;
+    plan.overlappedError = ERROR_OPERATION_ABORTED;
+    script.SetBlockWait(true);
+    script.PushReceiveScript(plan);
+    env.Connect();
+
+    auto receiveFuture = std::async(std::launch::async, [&env]() {
+        std::vector<uint8_t> buffer(16, 0);
+        return env.Receive(buffer, 2000);
+    });
+    QVERIFY2(
+        WaitUntil([&script]() { return script.waitEntered.load(); },
+                  std::chrono::milliseconds(500)),
+        "receive did not enter wait");
+
+    auto cancelFuture = std::async(std::launch::async, []() { ApdAacp_CancelReceive(); });
+    auto disconnectFuture = std::async(std::launch::async, []() { ApdAacp_Disconnect(); });
+    script.ReleaseWait();
+
+    cancelFuture.wait();
+    disconnectFuture.wait();
+    receiveFuture.wait();
     QCOMPARE(script.getOverlappedResultCount.load(), 1);
-    ApdAacp_Disconnect();
+    QCOMPARE(script.getOverlappedResultWaitTrueCount.load(), 1);
+    QCOMPARE(script.pendingOperationCount.load(), 0);
 }
 
 void AacpBridgeIoTests::NoPendingOperationAfterReceiveReturns()
 {
-    BridgeIoTestStateGuard guard;
-    ScriptIoPort script;
+    ScopedBridgeIoEnvironment env;
+    auto &script = env.io();
     ReceiveScript first;
     first.pending = true;
     first.waitResult = WAIT_TIMEOUT;
@@ -593,14 +780,92 @@ void AacpBridgeIoTests::NoPendingOperationAfterReceiveReturns()
     second.pending = false;
     second.immediateBytes = 2;
     second.payload = {0xAA, 0xBB};
-    script.receiveScripts.push_back(first);
-    script.receiveScripts.push_back(second);
-    script.ConnectBridge();
+    script.PushReceiveScript(first);
+    script.PushReceiveScript(second);
+    env.Connect();
 
     std::vector<uint8_t> buffer(16, 0);
-    QCOMPARE(script.Receive(buffer, 20), 0);
-    QCOMPARE(script.Receive(buffer, 100), 2);
-    ApdAacp_Disconnect();
+    QCOMPARE(env.Receive(buffer, 20), 0);
+    QCOMPARE(script.pendingOperationCount.load(), 0);
+    QCOMPARE(env.Receive(buffer, 100), 2);
+    QCOMPARE(script.pendingOperationCount.load(), 0);
+}
+
+void AacpBridgeIoTests::StartCancelRace()
+{
+    ScopedBridgeIoEnvironment env;
+    auto &script = env.io();
+    ReceiveScript plan;
+    plan.pending = true;
+    plan.waitResult = WAIT_OBJECT_0;
+    plan.overlappedSuccess = false;
+    plan.overlappedError = ERROR_OPERATION_ABORTED;
+    script.PushReceiveScript(plan);
+    script.SetBlockReceiveStart(true);
+    env.Connect();
+
+    std::atomic<bool> disconnectReturned{false};
+    auto receiveFuture = std::async(std::launch::async, [&env]() {
+        std::vector<uint8_t> buffer(16, 0);
+        return env.Receive(buffer, 5000);
+    });
+    QVERIFY2(
+        WaitUntil([&script]() { return script.IsReceiveStartBlocked(); },
+                  std::chrono::milliseconds(500)),
+        "DeviceIoControl did not block on RECEIVE");
+
+    auto disconnectFuture = std::async(std::launch::async, [&disconnectReturned]() {
+        ApdAacp_Disconnect();
+        disconnectReturned.store(true);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    QVERIFY2(!disconnectReturned.load(), "Disconnect returned before RECEIVE unblocked");
+
+    script.ReleaseReceiveStart();
+    QVERIFY2(
+        WaitUntil([&disconnectReturned]() { return disconnectReturned.load(); },
+                  std::chrono::seconds(2)),
+        "Disconnect did not complete after RECEIVE unblocked");
+    QVERIFY(receiveFuture.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    QCOMPARE(receiveFuture.get(), -2);
+    QCOMPARE(script.getOverlappedResultCount.load(), 1);
+    QCOMPARE(script.getOverlappedResultWaitTrueCount.load(), 1);
+    QCOMPARE(script.pendingOperationCount.load(), 0);
+    disconnectFuture.wait();
+}
+
+void AacpBridgeIoTests::EpochRace()
+{
+    constexpr int kIterations = 1000;
+    for (int iteration = 0; iteration < kIterations; ++iteration) {
+        ScopedBridgeIoEnvironment env;
+        auto &script = env.io();
+        ReceiveScript plan;
+        plan.pending = true;
+        plan.waitResult = WAIT_OBJECT_0;
+        plan.overlappedSuccess = true;
+        plan.overlappedBytes = 4;
+        plan.payload = {0xDE, 0xAD, static_cast<uint8_t>(iteration & 0xFF),
+                        static_cast<uint8_t>((iteration >> 8) & 0xFF)};
+        script.PushReceiveScript(plan);
+        env.Connect();
+
+        std::vector<uint8_t> buffer(16, 0x55);
+        auto receiveFuture = std::async(std::launch::async, [&env, &buffer]() {
+            return env.Receive(buffer, 2000);
+        });
+        ApdAacp_Disconnect();
+        QVERIFY(receiveFuture.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+        QCOMPARE(receiveFuture.get(), -2);
+        for (const auto byte : buffer) {
+            QCOMPARE(byte, static_cast<uint8_t>(0x55));
+        }
+        QCOMPARE(script.getOverlappedResultCount.load(), 1);
+        QCOMPARE(script.pendingOperationCount.load(), 0);
+
+        env.Connect(0x1000 + static_cast<uint64_t>(iteration));
+        QCOMPARE(script.pendingOperationCount.load(), 0);
+    }
 }
 
 QTEST_GUILESS_MAIN(AacpBridgeIoTests)
