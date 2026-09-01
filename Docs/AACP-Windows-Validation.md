@@ -4,8 +4,8 @@
 
 **Base commit:** `c25ae02f60c3d1f0153103d2c474243aaafae993`
 **Date:** 2026-09-01
-**Implementation environment:** Debian x86_64, MinGW-w64 GCC 12-posix; no CMake, Qt, Wine,
-Visual Studio, WDK, Windows driver, or AirPods hardware
+**Primary implementation environment:** Debian x86_64, MinGW-w64 GCC 12-posix; no CMake, Qt,
+Wine, Visual Studio, WDK, Windows driver, or AirPods hardware
 
 ### Scope and resulting invariants
 
@@ -28,8 +28,8 @@ Visual Studio, WDK, Windows driver, or AirPods hardware
   returns. Therefore that callback may synchronously Disconnect without racing an unassigned thread,
   and `Connect` reports the final generation/state rather than stale success.
 - Test-only `Io::SetPortForTesting` and `Io::ResetPortForTesting` declarations and definitions are
-  compiled only with `APD_AACP_BRIDGE_TEST_HOOKS`. The production DLL still exports only six C ABI
-  functions.
+  compiled only with `APD_AACP_BRIDGE_TEST_HOOKS`. A build without that macro exports only the six
+  production C ABI functions; a test-enabled build intentionally also exports test hooks.
 
 ### Executed validation
 
@@ -41,8 +41,8 @@ The following checks were actually run in the Round 6 implementation environment
 | Native GCC syntax compile: `AacpSessionTests` with Qt API stubs | passed |
 | MinGW syntax compile: `AacpBridgeIoTests` with Qt API stubs | passed |
 | MinGW syntax compile: Bridge, production and test-hook variants | passed |
-| MinGW production Bridge DLL link | passed |
-| Production DLL export-table inspection | exactly 6 AACP C ABI exports |
+| MinGW Bridge DLL link without test hooks | passed |
+| MinGW non-test DLL export-table inspection | exactly 6 AACP C ABI exports |
 | Native public-API Session concurrency harness against Round 5 | all five regressions reproduced |
 | Post-format harness against Round 6, 100 runs per scenario | 500/500 passed |
 | AddressSanitizer + UndefinedBehaviorSanitizer, 10 runs per scenario | 50/50 passed |
@@ -63,7 +63,39 @@ Round 6 returned success for all five scenarios. This harness is useful concurre
 does not replace MSVC/QtTest or Windows driver validation. LeakSanitizer was disabled because it
 cannot run under this managed environment's ptrace setup.
 
-### Added/strengthened Windows Qt tests (not executed in this environment)
+### Windows MSVC validation (executed 2026-09-01)
+
+The repository was independently synchronized to `9e9c7e6` and validated in
+`Build/Validation-Round6` with Visual Studio 2022, Win32, RelWithDebInfo, and
+`APD_BUILD_TESTS=ON`.
+
+- Application and test build: passed.
+- CTest: 6/6 passed in 7.60 seconds. Direct CTest execution required the application `Binary`
+  directory and Qt `bin` directory in `PATH`.
+
+| Suite | Passed | Failed | Skipped |
+|-------|--------|--------|---------|
+| `AacpBridgeTests` | 7 | 0 | 0 |
+| `AacpBridgeIoTests` | 23 | 0 | 0 |
+| `AacpSessionTests` | 20 | 0 | 0 |
+
+Stability runs also passed without failures:
+
+| Suite combination | Runs | Failures |
+|-------------------|------|----------|
+| `AacpBridgeTests` + `AacpBridgeIoTests` | 500 | 0 |
+| `AacpSessionTests` | 50 | 0 |
+
+With the broad `EpochRace` bounded to 50 iterations, the complete Bridge I/O suite takes about one
+second instead of the roughly 110-second Round 5 run; 500 combined Bridge runs completed in about
+11 minutes.
+
+The KMDF build still fails with `MSB8020` because the `WindowsKernelModeDriver10.0` toolset is not
+installed. Because this validation used `APD_BUILD_TESTS=ON`, its Bridge DLL intentionally exports
+test symbols in addition to the six production C ABI functions. It is not evidence for the final
+shipping export table.
+
+### Added/strengthened Windows Qt tests
 
 - `AacpBridgeIoTests`: 23 Windows cases, including
   `EpochChangesWhileGetOverlappedResultBlocked`, `DisconnectWinsWaitFailure`,
@@ -80,20 +112,20 @@ cannot run under this managed environment's ptrace setup.
 
 | Item | Status |
 |------|--------|
-| CMake configure / MSVC Win32 application build | not run; CMake/Visual Studio unavailable |
-| QtTest / CTest | not run; Qt and Wine unavailable |
+| MSVC shipping build with `APD_BUILD_TESTS=OFF` and six-export `dumpbin` check | not run |
 | Visual Studio 2019 compatibility | not validated |
-| KMDF build / InfVerif / Inf2Cat / SDV | not repeated; WDK remains unavailable |
+| Successful KMDF build / InfVerif / Inf2Cat / SDV | blocked; WDK remains unavailable |
 | TESTSIGNING / certificate / driver install / Driver Verifier | not run |
 | GUI language-switch smoke test | not run |
 | Real AirPods packets | not run; 需真机验证 |
 
 ### Required Windows follow-up
 
-Run the repository Win32 build and all six CTest targets on Windows. Record actual QtTest
-passed/failed/skipped counts and elapsed time; do not promote the expected test counts above to pass
-results. The scripted Bridge `Io::Port`, loopback, native harness, and MinGW DLL are not substitutes
-for MSVC, the signed KMDF driver, or real hardware.
+Run a clean `APD_BUILD_TESTS=OFF` shipping build and verify that `dumpbin /exports` reports only the
+six production C ABI functions. Then install WDK and proceed with KMDF static/signing checks, driver
+installation, Driver Verifier, and real AirPods validation. The scripted Bridge `Io::Port`,
+loopback, native harness, MinGW DLL, and MSVC Qt tests are not substitutes for the signed KMDF
+driver or real hardware.
 
 ## Round 5 — historical record
 
