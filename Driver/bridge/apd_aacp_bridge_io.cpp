@@ -10,7 +10,6 @@ namespace {
 
 Port g_defaultPort{};
 Port *g_activePort{&g_defaultPort};
-Port *g_testPort{nullptr};
 
 } // namespace
 
@@ -19,16 +18,16 @@ Port &GetPort()
     return *g_activePort;
 }
 
+#ifdef APD_AACP_BRIDGE_TEST_HOOKS
 void SetPortForTesting(Port *port)
 {
-    g_testPort = port;
     g_activePort = port != nullptr ? port : &g_defaultPort;
 }
 
 void ResetPortForTesting()
 {
-    g_testPort = nullptr;
     g_activePort = &g_defaultPort;
 }
+#endif
 
 } // namespace ApdAacpBridge::Io

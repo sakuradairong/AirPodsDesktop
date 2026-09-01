@@ -7,7 +7,7 @@
 #include "apd_aacp_bridge.h"
 
 #ifdef APD_AACP_BRIDGE_TEST_HOOKS
-#    include "apd_aacp_bridge_test_support.h"
+    #include "apd_aacp_bridge_test_support.h"
 #endif
 
 #include <algorithm>
@@ -20,7 +20,7 @@
 #include <vector>
 
 #ifndef NOMINMAX
-#    define NOMINMAX
+    #define NOMINMAX
 #endif
 #include <windows.h>
 #include <cfgmgr32.h>
@@ -41,8 +41,6 @@ enum class ReceiveCancelReason { None, UserCancel, Disconnect, InternalTimeout }
 
 enum class ReceiveOutcome { Data, Timeout, Cancelled, RemoteDisconnect, Busy, Error };
 
-enum class ReceivePhase { Created, Starting, Pending, Finalizing, Finished };
-
 struct ReceiveOperation {
     OVERLAPPED overlapped{};
     HANDLE event{nullptr};
@@ -51,9 +49,7 @@ struct ReceiveOperation {
     uint32_t connectionEpoch{0};
     std::atomic<ReceiveCancelReason> cancelReason{ReceiveCancelReason::None};
     std::atomic<bool> pending{false};
-    std::atomic<ReceivePhase> phase{ReceivePhase::Created};
     std::atomic<bool> cancelIoSubmitted{false};
-    ReceiveOutcome outcome{ReceiveOutcome::Error};
     DWORD completedBytes{0};
 };
 
@@ -131,11 +127,6 @@ void SubmitCancelIo(ReceiveOperation &operation)
     }
 }
 
-void NotifyDrainWaiters()
-{
-    g_state.drainCv.notify_all();
-}
-
 void ReleaseReceiveOperation(const std::shared_ptr<ReceiveOperation> &operation)
 {
     if (operation->event != nullptr) {
@@ -149,7 +140,7 @@ void ReleaseReceiveOperation(const std::shared_ptr<ReceiveOperation> &operation)
             g_state.activeReceive.reset();
         }
     }
-    NotifyDrainWaiters();
+    g_state.drainCv.notify_all();
 }
 
 void WaitForActiveReceiveDrain()
@@ -181,18 +172,13 @@ struct OwnerDrainResult {
 OwnerDrainResult DrainReceiveOperationOwner(
     ReceiveOperation &operation, bool cancellationRequested, bool forceErrorAfterDrain)
 {
-    if (operation.phase.load() == ReceivePhase::Finished) {
-        return {operation.outcome, operation.completedBytes};
-    }
-
-    operation.phase.store(ReceivePhase::Finalizing);
-    const uint32_t currentEpoch = g_state.connectionEpoch.load(std::memory_order_acquire);
     const auto finalizeOutcome = [&](ReceiveOutcome outcome) -> ReceiveOutcome {
-        if (forceErrorAfterDrain) {
-            return ReceiveOutcome::Error;
-        }
+        const uint32_t currentEpoch = g_state.connectionEpoch.load(std::memory_order_acquire);
         if (operation.connectionEpoch != currentEpoch) {
             return ReceiveOutcome::RemoteDisconnect;
+        }
+        if (forceErrorAfterDrain) {
+            return ReceiveOutcome::Error;
         }
         return outcome;
     };
@@ -203,8 +189,6 @@ OwnerDrainResult DrainReceiveOperationOwner(
             outcome = ReceiveOutcome::Data;
         }
         outcome = finalizeOutcome(outcome);
-        operation.outcome = outcome;
-        operation.phase.store(ReceivePhase::Finished);
         return {outcome, operation.completedBytes};
     }
 
@@ -223,8 +207,6 @@ OwnerDrainResult DrainReceiveOperationOwner(
             outcome = ReceiveOutcome::Data;
         }
         outcome = finalizeOutcome(outcome);
-        operation.outcome = outcome;
-        operation.phase.store(ReceivePhase::Finished);
         return {outcome, bytesTransferred};
     }
 
@@ -238,8 +220,6 @@ OwnerDrainResult DrainReceiveOperationOwner(
         outcome = ReceiveOutcome::RemoteDisconnect;
     }
     outcome = finalizeOutcome(outcome);
-    operation.outcome = outcome;
-    operation.phase.store(ReceivePhase::Finished);
     return {outcome, 0};
 }
 
@@ -247,7 +227,6 @@ enum class StartReceiveResult { ImmediateData, ImmediateError, ImmediateRemoteDi
 
 StartReceiveResult BeginReceiveOperation(const std::shared_ptr<ReceiveOperation> &operation)
 {
-    operation->phase.store(ReceivePhase::Starting);
     operation->event = GetPort().createEventW(nullptr, TRUE, FALSE, nullptr);
     if (operation->event == nullptr) {
         return StartReceiveResult::ImmediateError;
@@ -264,7 +243,6 @@ StartReceiveResult BeginReceiveOperation(const std::shared_ptr<ReceiveOperation>
     if (started) {
         operation->pending.store(false);
         operation->completedBytes = bytesReturned;
-        operation->phase.store(ReceivePhase::Pending);
         return bytesReturned > 0 ? StartReceiveResult::ImmediateData
                                  : StartReceiveResult::ImmediateError;
     }
@@ -272,7 +250,6 @@ StartReceiveResult BeginReceiveOperation(const std::shared_ptr<ReceiveOperation>
     const DWORD error = GetPort().getLastError();
     if (error == ERROR_IO_PENDING) {
         operation->pending.store(true);
-        operation->phase.store(ReceivePhase::Pending);
         return StartReceiveResult::Pending;
     }
     if (error == ERROR_DEVICE_NOT_CONNECTED) {
@@ -372,8 +349,7 @@ bool OpenDriverDeviceLocked()
     g_state.devicePath = paths.front();
     g_state.syncHandle = GetPort().createFileW(
         g_state.devicePath.c_str(), GENERIC_READ | GENERIC_WRITE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
-        nullptr);
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (g_state.syncHandle == INVALID_HANDLE_VALUE) {
         g_state.devicePath.clear();
         return false;
@@ -381,8 +357,7 @@ bool OpenDriverDeviceLocked()
 
     g_state.asyncHandle = GetPort().createFileW(
         g_state.devicePath.c_str(), GENERIC_READ | GENERIC_WRITE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED,
-        nullptr);
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
     if (g_state.asyncHandle == INVALID_HANDLE_VALUE) {
         CloseDriverHandlesLocked();
         return false;
@@ -420,8 +395,8 @@ int ReceiveViaDriver(uint8_t *buffer, std::size_t *inOutLength, uint32_t timeout
     const auto finish = [&](OwnerDrainResult drain) -> int {
         int mapped = MapReceiveOutcome(drain.outcome, 0);
         if (drain.outcome == ReceiveOutcome::Data) {
-            const auto copyLength = std::min<std::size_t>(
-                *inOutLength, static_cast<std::size_t>(drain.completedBytes));
+            const auto copyLength =
+                std::min<std::size_t>(*inOutLength, static_cast<std::size_t>(drain.completedBytes));
             std::memcpy(buffer, operation->buffer, copyLength);
             *inOutLength = copyLength;
             mapped = static_cast<int>(copyLength);
@@ -436,8 +411,7 @@ int ReceiveViaDriver(uint8_t *buffer, std::size_t *inOutLength, uint32_t timeout
         return -2;
     }
     if (startResult == StartReceiveResult::ImmediateError) {
-        ReleaseReceiveOperation(operation);
-        return -1;
+        return finish(DrainReceiveOperationOwner(*operation, false, false));
     }
     if (startResult == StartReceiveResult::ImmediateData) {
         return finish(DrainReceiveOperationOwner(*operation, false, false));
@@ -447,20 +421,8 @@ int ReceiveViaDriver(uint8_t *buffer, std::size_t *inOutLength, uint32_t timeout
         return finish(DrainReceiveOperationOwner(*operation, true, false));
     }
 
-    const auto cancelPollDeadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
-    while (operation->cancelReason.load() == ReceiveCancelReason::None &&
-           std::chrono::steady_clock::now() < cancelPollDeadline)
-    {
-        GetPort().sleep(1);
-    }
-    if (operation->cancelReason.load() != ReceiveCancelReason::None) {
-        return finish(DrainReceiveOperationOwner(*operation, true, false));
-    }
-
     const DWORD waitResult = GetPort().waitForSingleObject(operation->event, timeoutMs);
-    bool cancellationRequested =
-        operation->cancelReason.load() != ReceiveCancelReason::None;
+    bool cancellationRequested = operation->cancelReason.load() != ReceiveCancelReason::None;
     bool forceErrorAfterDrain = false;
     if (waitResult == WAIT_TIMEOUT) {
         StoreCancelReason(*operation, ReceiveCancelReason::InternalTimeout);
@@ -472,8 +434,8 @@ int ReceiveViaDriver(uint8_t *buffer, std::size_t *inOutLength, uint32_t timeout
         forceErrorAfterDrain = true;
     }
 
-    return finish(DrainReceiveOperationOwner(
-        *operation, cancellationRequested, forceErrorAfterDrain));
+    return finish(
+        DrainReceiveOperationOwner(*operation, cancellationRequested, forceErrorAfterDrain));
 }
 
 void ResetLoopbackSessionLocked()
@@ -545,8 +507,8 @@ extern "C" APD_AACP_API void ApdAacp_SetLoopbackModeForTesting(bool enabled)
     }
 }
 
-extern "C" APD_AACP_API void ApdAacp_SetInterfacePathsForTesting(
-    const wchar_t *const *paths, std::size_t count)
+extern "C" APD_AACP_API void
+ApdAacp_SetInterfacePathsForTesting(const wchar_t *const *paths, std::size_t count)
 {
     std::lock_guard lock{g_state.stateMutex};
     g_state.testInterfacePaths.clear();
