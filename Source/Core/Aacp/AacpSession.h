@@ -53,6 +53,8 @@ public:
     ~Session();
 
     bool IsAvailable() const;
+    // State callbacks may run on the receive thread. A synchronous Connect from that callback is
+    // rejected to avoid replacing and joining the current std::jthread from itself.
     bool Connect(uint64_t bluetoothAddress);
     void Disconnect();
 
@@ -65,8 +67,6 @@ public:
 
     void SetHandshakeDeadlineForTesting(std::chrono::milliseconds deadline);
 
-    void ReceiveLoop(std::stop_token stopToken);
-
 private:
     enum class HandshakeStep { None, AwaitingFeaturesAck, Complete };
 
@@ -78,30 +78,41 @@ private:
     };
 
     std::unique_ptr<Transport> _transport;
+    // Lock order is lifecycle -> transport command -> state. Never hold the transport-command
+    // mutex while joining another thread: a receive callback may be finishing a handshake send.
     mutable std::mutex _mutex;
     std::mutex _lifecycleMutex;
+    std::mutex _transportCommandMutex;
     SessionState _state;
     StateCallback _onStateChanged;
     std::jthread _receiveThread;
     std::atomic<bool> _running{false};
+    // Set only when a receive-thread callback cannot enter a lifecycle operation because another
+    // thread owns it. The owner observes the request after joining the receive thread.
+    std::atomic<bool> _disconnectRequested{false};
     std::atomic<uint64_t> _deviceGeneration{0};
     HandshakeStep _handshakeStep{HandshakeStep::None};
     int _handshakeRetries{0};
     std::chrono::steady_clock::time_point _handshakeDeadline{};
     std::chrono::milliseconds _handshakeDeadlineDuration{kHandshakeDeadline};
-    uint64_t _connectedAddress{0};
+
+    static thread_local Session *_receiveThreadSession;
 
     void InvokeCallback(const SessionState &state, uint64_t generation);
-    void UpdateState(const SessionState &state);
-    NotificationPlan PlanNotification(const Aap::ParsedNotification &notification);
-    void HandleNotification(const Aap::ParsedNotification &notification);
-    bool SendCurrentHandshakePacket();
-    bool WritePacket(const std::vector<uint8_t> &packet, bool allowBeforeHandshakeComplete = false);
-    void FailSession(SessionFailureReason reason);
-    void CloseTransport();
-    bool IsHandshakeExpired() const;
-    bool HandleHandshakeExpiry();
+    NotificationPlan
+    PlanNotification(const Aap::ParsedNotification &notification, uint64_t generation);
+    void HandleNotification(const Aap::ParsedNotification &notification, uint64_t generation);
+    bool SendCurrentHandshakePacket(uint64_t generation, bool commandLockHeld);
+    bool WritePacket(
+        const std::vector<uint8_t> &packet, bool allowBeforeHandshakeComplete = false,
+        std::optional<uint64_t> expectedGeneration = std::nullopt);
+    bool SendPacketWhileCommandLocked(const std::vector<uint8_t> &packet);
+    void FailSession(SessionFailureReason reason, uint64_t generation);
+    bool IsHandshakeExpired(uint64_t generation) const;
+    bool HandleHandshakeExpiry(uint64_t generation);
     void StopReceiveThread();
+    void ReceiveLoopForGeneration(std::stop_token stopToken, uint64_t generation);
+    void DisconnectFromReceiveThread();
     void ResetSessionFieldsLocked();
 };
 

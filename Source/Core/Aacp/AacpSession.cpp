@@ -6,6 +6,7 @@
 #include "AacpSession.h"
 
 #include <chrono>
+#include <condition_variable>
 #include <utility>
 
 #include "../Aap/AapPackets.h"
@@ -13,10 +14,23 @@
 
 namespace Core::Aacp {
 
+namespace {
+
+struct ReceiveStartGate {
+    std::mutex mutex;
+    std::condition_variable_any cv;
+    bool open{false};
+};
+
+} // namespace
+
+thread_local Session *Session::_receiveThreadSession = nullptr;
+
 Session::Session(std::unique_ptr<Transport> transport) : _transport{std::move(transport)} {}
 
 Session::~Session()
 {
+    SetOnStateChanged({});
     Disconnect();
 }
 
@@ -33,9 +47,7 @@ void Session::StopReceiveThread()
     }
 
     _receiveThread.request_stop();
-    if (_receiveThread.joinable() &&
-        _receiveThread.get_id() != std::this_thread::get_id())
-    {
+    if (_receiveThread.joinable() && _receiveThread.get_id() != std::this_thread::get_id()) {
         _receiveThread.join();
     }
 }
@@ -44,115 +56,193 @@ void Session::ResetSessionFieldsLocked()
 {
     _handshakeStep = HandshakeStep::None;
     _handshakeRetries = 0;
-    _connectedAddress = 0;
 }
 
 bool Session::Connect(uint64_t bluetoothAddress)
 {
-    SessionState notifyState;
-    StateCallback callback;
-    uint64_t deviceGeneration = 0;
-    bool success = false;
-
-    {
-        std::lock_guard lifecycleLock{_lifecycleMutex};
-
-        StopReceiveThread();
-        if (_transport) {
-            _transport->Disconnect();
-        }
-
-        {
-            std::lock_guard lock{_mutex};
-            ResetSessionFieldsLocked();
-            _running = false;
-        }
-
-        const bool transportConnected =
-            _transport != nullptr && _transport->Connect(bluetoothAddress);
-        deviceGeneration = ++_deviceGeneration;
-
-        if (!transportConnected) {
-            LOG(Warn, "AACP transport connect failed for address {:#x}", bluetoothAddress);
-            std::lock_guard lock{_mutex};
-            _state = SessionState{};
-            _state.failureReason = SessionFailureReason::ConnectFailed;
-            _state.deviceGeneration = deviceGeneration;
-            notifyState = _state;
-            callback = _onStateChanged;
-        }
-        else {
-            {
-                std::lock_guard lock{_mutex};
-                _connectedAddress = bluetoothAddress;
-                _handshakeStep = HandshakeStep::None;
-                _handshakeRetries = 0;
-                _handshakeDeadline = std::chrono::steady_clock::now() + _handshakeDeadlineDuration;
-                _state = SessionState{};
-                _state.connected = true;
-                _state.deviceGeneration = deviceGeneration;
-                _running = true;
-            }
-
-            if (!SendCurrentHandshakePacket()) {
-                CloseTransport();
-                std::lock_guard lock{_mutex};
-                _state.connected = false;
-                _state.failureReason = SessionFailureReason::HandshakeSendFailed;
-                _running = false;
-                notifyState = _state;
-                callback = _onStateChanged;
-            }
-            else {
-                _receiveThread =
-                    std::jthread{[this](std::stop_token stopToken) { ReceiveLoop(stopToken); }};
-                success = true;
-            }
-        }
-    }
-
-    if (!success) {
-        if (callback) {
-            InvokeCallback(notifyState, deviceGeneration);
-        }
+    if (_receiveThreadSession == this) {
+        LOG(Warn, "AACP Connect rejected from the receive-thread callback");
         return false;
     }
 
-    UpdateState(GetState());
-    return true;
+    SessionState notifyState;
+    uint64_t deviceGeneration = 0;
+    bool success = false;
+    std::shared_ptr<ReceiveStartGate> receiveStartGate;
+
+    {
+        std::lock_guard lifecycleLock{_lifecycleMutex};
+        {
+            std::lock_guard commandLock{_transportCommandMutex};
+            _disconnectRequested = false;
+            deviceGeneration = ++_deviceGeneration;
+            std::lock_guard lock{_mutex};
+            ResetSessionFieldsLocked();
+            _state = SessionState{};
+            _state.deviceGeneration = deviceGeneration;
+            _running = false;
+        }
+
+        StopReceiveThread();
+
+        {
+            std::lock_guard commandLock{_transportCommandMutex};
+            if (_transport) {
+                _transport->Disconnect();
+            }
+
+            if (_disconnectRequested.exchange(false)) {
+                notifyState = GetState();
+            }
+            else {
+                const bool transportConnected =
+                    _transport != nullptr && _transport->Connect(bluetoothAddress);
+
+                if (!transportConnected) {
+                    LOG(Warn, "AACP transport connect failed for address {:#x}", bluetoothAddress);
+                    std::lock_guard lock{_mutex};
+                    _state = SessionState{};
+                    _state.failureReason = SessionFailureReason::ConnectFailed;
+                    _state.deviceGeneration = deviceGeneration;
+                    notifyState = _state;
+                }
+                else if (_disconnectRequested.exchange(false)) {
+                    _transport->Disconnect();
+                    notifyState = GetState();
+                }
+                else {
+                    {
+                        std::lock_guard lock{_mutex};
+                        _handshakeStep = HandshakeStep::None;
+                        _handshakeRetries = 0;
+                        _handshakeDeadline =
+                            std::chrono::steady_clock::now() + _handshakeDeadlineDuration;
+                        _state = SessionState{};
+                        _state.connected = true;
+                        _state.deviceGeneration = deviceGeneration;
+                        _running = true;
+                    }
+
+                    if (!SendCurrentHandshakePacket(deviceGeneration, true)) {
+                        _transport->Disconnect();
+                        std::lock_guard lock{_mutex};
+                        _state.connected = false;
+                        _state.failureReason = SessionFailureReason::HandshakeSendFailed;
+                        _running = false;
+                        notifyState = _state;
+                    }
+                    else {
+                        notifyState = GetState();
+                        success = true;
+                    }
+                }
+            }
+        }
+
+        if (success) {
+            receiveStartGate = std::make_shared<ReceiveStartGate>();
+            _receiveThread = std::jthread{
+                [this, deviceGeneration, receiveStartGate](std::stop_token stopToken) mutable {
+                    std::unique_lock gateLock{receiveStartGate->mutex};
+                    if (!receiveStartGate->cv.wait(gateLock, stopToken, [&receiveStartGate]() {
+                            return receiveStartGate->open;
+                        }))
+                    {
+                        return;
+                    }
+                    gateLock.unlock();
+                    ReceiveLoopForGeneration(stopToken, deviceGeneration);
+                }};
+        }
+    }
+
+    InvokeCallback(notifyState, deviceGeneration);
+    if (receiveStartGate) {
+        {
+            std::lock_guard gateLock{receiveStartGate->mutex};
+            receiveStartGate->open = true;
+        }
+        receiveStartGate->cv.notify_all();
+    }
+    return success && _deviceGeneration.load() == deviceGeneration && GetState().connected;
 }
 
 void Session::Disconnect()
 {
+    if (_receiveThreadSession == this) {
+        DisconnectFromReceiveThread();
+        return;
+    }
+
     SessionState cleared;
-    StateCallback callback;
     uint64_t generation = 0;
+    bool shouldNotify = false;
 
     {
         std::lock_guard lifecycleLock{_lifecycleMutex};
+        {
+            std::lock_guard commandLock{_transportCommandMutex};
+            _disconnectRequested = false;
+            generation = ++_deviceGeneration;
+            std::lock_guard lock{_mutex};
+            shouldNotify = _state.connected || _state.handshakeComplete ||
+                           _state.failureReason != SessionFailureReason::None;
+            ResetSessionFieldsLocked();
+            cleared.deviceGeneration = generation;
+            _state = cleared;
+            _running = false;
+        }
+
+        StopReceiveThread();
+        {
+            std::lock_guard commandLock{_transportCommandMutex};
+            if (_transport) {
+                _transport->Disconnect();
+            }
+            _disconnectRequested = false;
+        }
+    }
+
+    if (shouldNotify) {
+        InvokeCallback(cleared, generation);
+    }
+}
+
+void Session::DisconnectFromReceiveThread()
+{
+    std::unique_lock lifecycleLock{_lifecycleMutex, std::try_to_lock};
+    if (!lifecycleLock.owns_lock()) {
+        _disconnectRequested = true;
+        _running = false;
+        return;
+    }
+
+    uint64_t generation = 0;
+    SessionState cleared;
+    bool shouldNotify = false;
+    {
+        std::lock_guard commandLock{_transportCommandMutex};
+        generation = ++_deviceGeneration;
+        {
+            std::lock_guard lock{_mutex};
+            shouldNotify = _state.connected || _state.handshakeComplete ||
+                           _state.failureReason != SessionFailureReason::None;
+            ResetSessionFieldsLocked();
+            cleared.deviceGeneration = generation;
+            _state = cleared;
+            _running = false;
+        }
 
         StopReceiveThread();
         if (_transport) {
             _transport->Disconnect();
         }
-
-        generation = ++_deviceGeneration;
-        bool hadActiveSession = false;
-        {
-            std::lock_guard lock{_mutex};
-            hadActiveSession = _state.connected || _state.handshakeComplete ||
-                _state.failureReason != SessionFailureReason::None;
-            ResetSessionFieldsLocked();
-            cleared.deviceGeneration = generation;
-            _state = cleared;
-            _running = false;
-            if (hadActiveSession) {
-                callback = _onStateChanged;
-            }
-        }
+        _disconnectRequested = false;
     }
 
-    if (callback) {
+    lifecycleLock.unlock();
+
+    if (shouldNotify) {
         InvokeCallback(cleared, generation);
     }
 }
@@ -186,33 +276,49 @@ void Session::SetOnStateChanged(StateCallback callback)
     _onStateChanged = std::move(callback);
 }
 
-void Session::ReceiveLoop(std::stop_token stopToken)
+void Session::ReceiveLoopForGeneration(std::stop_token stopToken, uint64_t generation)
 {
-    while (!stopToken.stop_requested() && _running.load()) {
-        if (HandleHandshakeExpiry()) {
+    struct ReceiveThreadMarker {
+        Session *&slot;
+        Session *previous{nullptr};
+
+        ReceiveThreadMarker(Session *&current, Session *session) : slot{current}, previous{current}
+        {
+            slot = session;
+        }
+
+        ~ReceiveThreadMarker()
+        {
+            slot = previous;
+        }
+    } receiveThreadMarker{_receiveThreadSession, this};
+
+    while (!stopToken.stop_requested() && _running.load() && _deviceGeneration.load() == generation)
+    {
+        if (HandleHandshakeExpiry(generation)) {
             return;
         }
 
         std::vector<uint8_t> buffer;
         buffer.resize(Aap::kMaxPacketSize);
 
-        const auto result = _transport->Receive(
-            buffer, static_cast<uint32_t>(kReceivePollInterval.count()));
+        const auto result =
+            _transport->Receive(buffer, static_cast<uint32_t>(kReceivePollInterval.count()));
         switch (result) {
         case ReceiveResult::Ok:
             break;
         case ReceiveResult::Timeout:
-            if (HandleHandshakeExpiry()) {
+            if (HandleHandshakeExpiry(generation)) {
                 return;
             }
             continue;
         case ReceiveResult::Cancelled:
             return;
         case ReceiveResult::RemoteDisconnect:
-            FailSession(SessionFailureReason::TransportError);
+            FailSession(SessionFailureReason::TransportError, generation);
             return;
         case ReceiveResult::Error:
-            FailSession(SessionFailureReason::TransportError);
+            FailSession(SessionFailureReason::TransportError, generation);
             return;
         }
 
@@ -222,7 +328,7 @@ void Session::ReceiveLoop(std::stop_token stopToken)
             continue;
         }
 
-        HandleNotification(*notification);
+        HandleNotification(*notification, generation);
     }
 }
 
@@ -239,19 +345,14 @@ void Session::InvokeCallback(const SessionState &state, uint64_t generation)
     }
 }
 
-void Session::UpdateState(const SessionState &state)
-{
-    {
-        std::lock_guard lock{_mutex};
-        _state = state;
-    }
-    InvokeCallback(state, state.deviceGeneration);
-}
-
-Session::NotificationPlan Session::PlanNotification(const Aap::ParsedNotification &notification)
+Session::NotificationPlan
+Session::PlanNotification(const Aap::ParsedNotification &notification, uint64_t generation)
 {
     NotificationPlan plan;
     std::lock_guard lock{_mutex};
+    if (!_state.connected || _state.deviceGeneration != generation) {
+        return plan;
+    }
     plan.notifyState = _state;
 
     switch (notification.kind) {
@@ -306,62 +407,75 @@ Session::NotificationPlan Session::PlanNotification(const Aap::ParsedNotificatio
     return plan;
 }
 
-void Session::HandleNotification(const Aap::ParsedNotification &notification)
+void Session::HandleNotification(const Aap::ParsedNotification &notification, uint64_t generation)
 {
-    auto plan = PlanNotification(notification);
+    auto plan = PlanNotification(notification, generation);
 
     if (plan.failure.has_value()) {
-        CloseTransport();
-        FailSession(*plan.failure);
+        FailSession(*plan.failure, generation);
         return;
     }
 
     if (!plan.outboundPacket.empty()) {
-        if (!WritePacket(plan.outboundPacket, true)) {
-            CloseTransport();
-            FailSession(SessionFailureReason::HandshakeSendFailed);
+        if (!WritePacket(plan.outboundPacket, true, generation)) {
+            FailSession(SessionFailureReason::HandshakeSendFailed, generation);
             return;
         }
     }
 
     if (plan.shouldNotify && plan.notifyState.has_value()) {
-        UpdateState(*plan.notifyState);
+        InvokeCallback(*plan.notifyState, generation);
     }
 }
 
-bool Session::SendCurrentHandshakePacket()
+bool Session::SendCurrentHandshakePacket(uint64_t generation, bool commandLockHeld)
 {
     HandshakeStep step;
     {
         std::lock_guard lock{_mutex};
+        if (!_state.connected || _state.deviceGeneration != generation) {
+            return false;
+        }
         step = _handshakeStep;
     }
 
+    std::vector<uint8_t> packet;
     switch (step) {
     case HandshakeStep::None:
-        return WritePacket(
-            std::vector<uint8_t>(
-                Aap::Packets::Connection::kHandshake.begin(),
-                Aap::Packets::Connection::kHandshake.end()),
-            true);
+        packet.assign(
+            Aap::Packets::Connection::kHandshake.begin(),
+            Aap::Packets::Connection::kHandshake.end());
+        break;
     case HandshakeStep::AwaitingFeaturesAck:
-        return WritePacket(
-            std::vector<uint8_t>(
-                Aap::Packets::Connection::kSetSpecificFeatures.begin(),
-                Aap::Packets::Connection::kSetSpecificFeatures.end()),
-            true);
+        packet.assign(
+            Aap::Packets::Connection::kSetSpecificFeatures.begin(),
+            Aap::Packets::Connection::kSetSpecificFeatures.end());
+        break;
     case HandshakeStep::Complete:
         return true;
     }
 
-    return false;
+    if (commandLockHeld) {
+        return SendPacketWhileCommandLocked(packet);
+    }
+    return WritePacket(packet, true, generation);
 }
 
-bool Session::WritePacket(const std::vector<uint8_t> &packet, bool allowBeforeHandshakeComplete)
+bool Session::WritePacket(
+    const std::vector<uint8_t> &packet, bool allowBeforeHandshakeComplete,
+    std::optional<uint64_t> expectedGeneration)
 {
+    std::unique_lock commandLock{_transportCommandMutex, std::try_to_lock};
+    if (!commandLock.owns_lock()) {
+        return false;
+    }
+
     {
         std::lock_guard lock{_mutex};
         if (!_state.connected) {
+            return false;
+        }
+        if (expectedGeneration.has_value() && _state.deviceGeneration != *expectedGeneration) {
             return false;
         }
         if (!allowBeforeHandshakeComplete && !_state.handshakeComplete) {
@@ -370,6 +484,14 @@ bool Session::WritePacket(const std::vector<uint8_t> &packet, bool allowBeforeHa
         }
     }
 
+    return SendPacketWhileCommandLocked(packet);
+}
+
+bool Session::SendPacketWhileCommandLocked(const std::vector<uint8_t> &packet)
+{
+    if (!_transport) {
+        return false;
+    }
     if (!_transport->Send(packet)) {
         LOG(Warn, "AACP send failed ({} bytes)", packet.size());
         return false;
@@ -377,38 +499,43 @@ bool Session::WritePacket(const std::vector<uint8_t> &packet, bool allowBeforeHa
     return true;
 }
 
-void Session::FailSession(SessionFailureReason reason)
+void Session::FailSession(SessionFailureReason reason, uint64_t generation)
 {
-    _running = false;
-    if (_transport) {
-        _transport->CancelReceive();
+    std::unique_lock lifecycleLock{_lifecycleMutex, std::defer_lock};
+    if (_receiveThreadSession == this) {
+        if (!lifecycleLock.try_lock()) {
+            return;
+        }
+    }
+    else {
+        lifecycleLock.lock();
     }
 
     SessionState failed;
-    StateCallback callback;
     {
-        std::lock_guard lock{_mutex};
-        failed = _state;
-        failed.connected = false;
-        failed.handshakeComplete = false;
-        failed.failureReason = reason;
-        failed.listeningMode.reset();
-        failed.conversationalAwareness.reset();
-        _state = failed;
-        _handshakeStep = HandshakeStep::None;
-        callback = _onStateChanged;
-    }
+        std::lock_guard commandLock{_transportCommandMutex};
+        {
+            std::lock_guard lock{_mutex};
+            if (!_state.connected || _state.deviceGeneration != generation) {
+                return;
+            }
+            _running = false;
+            failed = _state;
+            failed.connected = false;
+            failed.handshakeComplete = false;
+            failed.failureReason = reason;
+            failed.listeningMode.reset();
+            failed.conversationalAwareness.reset();
+            _state = failed;
+            _handshakeStep = HandshakeStep::None;
+        }
 
-    if (callback) {
-        InvokeCallback(failed, failed.deviceGeneration);
+        if (_transport) {
+            _transport->Disconnect();
+        }
     }
-}
-
-void Session::CloseTransport()
-{
-    if (_transport) {
-        _transport->Disconnect();
-    }
+    lifecycleLock.unlock();
+    InvokeCallback(failed, failed.deviceGeneration);
 }
 
 void Session::SetHandshakeDeadlineForTesting(std::chrono::milliseconds deadline)
@@ -417,25 +544,30 @@ void Session::SetHandshakeDeadlineForTesting(std::chrono::milliseconds deadline)
     _handshakeDeadlineDuration = deadline;
 }
 
-bool Session::IsHandshakeExpired() const
+bool Session::IsHandshakeExpired(uint64_t generation) const
 {
     std::lock_guard lock{_mutex};
+    if (!_state.connected || _state.deviceGeneration != generation) {
+        return false;
+    }
     if (_handshakeStep == HandshakeStep::Complete) {
         return false;
     }
     return std::chrono::steady_clock::now() >= _handshakeDeadline;
 }
 
-bool Session::HandleHandshakeExpiry()
+bool Session::HandleHandshakeExpiry(uint64_t generation)
 {
-    if (!IsHandshakeExpired()) {
+    if (!IsHandshakeExpired(generation)) {
         return false;
     }
 
     int retries = 0;
     {
         std::lock_guard lock{_mutex};
-        if (_handshakeStep == HandshakeStep::Complete) {
+        if (!_state.connected || _state.deviceGeneration != generation ||
+            _handshakeStep == HandshakeStep::Complete)
+        {
             return false;
         }
         retries = _handshakeRetries;
@@ -444,19 +576,22 @@ bool Session::HandleHandshakeExpiry()
     if (retries < kHandshakeMaxRetries) {
         {
             std::lock_guard lock{_mutex};
+            if (!_state.connected || _state.deviceGeneration != generation ||
+                _handshakeStep == HandshakeStep::Complete)
+            {
+                return false;
+            }
             ++_handshakeRetries;
             _handshakeDeadline = std::chrono::steady_clock::now() + _handshakeDeadlineDuration;
         }
-        if (!SendCurrentHandshakePacket()) {
-            CloseTransport();
-            FailSession(SessionFailureReason::HandshakeSendFailed);
+        if (!SendCurrentHandshakePacket(generation, false)) {
+            FailSession(SessionFailureReason::HandshakeSendFailed, generation);
             return true;
         }
         return false;
     }
 
-    CloseTransport();
-    FailSession(SessionFailureReason::HandshakeTimeout);
+    FailSession(SessionFailureReason::HandshakeTimeout, generation);
     return true;
 }
 

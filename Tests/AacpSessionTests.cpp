@@ -11,8 +11,8 @@
 #include <QtTest>
 
 #ifdef APD_OS_WIN
-#    include "../Driver/bridge/apd_aacp_bridge.h"
-#    include "../Driver/bridge/apd_aacp_bridge_test_support.h"
+    #include "../Driver/bridge/apd_aacp_bridge.h"
+    #include "../Driver/bridge/apd_aacp_bridge_test_support.h"
 #endif
 
 #include "BlockingFakeAacpTransport.h"
@@ -36,34 +36,20 @@ private Q_SLOTS:
     void DiscardsQueuedAckAcrossDisconnect();
     void PendingReceiveReturnsRemoteDisconnect();
     void InterfaceDiscoveryRequiresSingleDevice();
-    void SerialConnectBwaitsForBlockedConnectA();
+    void SerialConnectBWaitsForBlockedConnectA();
     void DisconnectWhileConnectBlocked();
+    void ControlSendRejectedWhileConnectBlocked();
+    void SendCompletesBeforeDisconnectReconnect();
+    void ConnectReportsCallbackDisconnect();
     void ReceiveThreadCallbackDisconnectDoesNotDeadlock();
+    void CallbackDisconnectVsConcurrentConnectDoesNotDeadlock();
+    void ReceiveThreadCallbackConnectIsRejected();
     void DiscardsStaleGenerationAckAfterReconnect();
 };
 
 namespace {
 
-void WaitUntil(const std::function<bool()> &predicate, std::chrono::milliseconds timeout)
-{
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (std::chrono::steady_clock::now() < deadline) {
-        if (predicate()) {
-            return;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-}
-
-bool WaitUntilChecked(
-    const std::function<bool()> &predicate, std::chrono::milliseconds timeout, const char *message)
-{
-    WaitUntil(predicate, timeout);
-    return QTest::qVerify(predicate(), message, "", __FILE__, __LINE__);
-}
-
-void AssertConnectFailedState(
-    Core::Aacp::Session &session, FakeAacpTransport *transport, bool expectCallback)
+void AssertConnectFailedState(Core::Aacp::Session &session, FakeAacpTransport *transport)
 {
     QVERIFY(!session.Connect(0x1234));
     const auto state = session.GetState();
@@ -71,7 +57,6 @@ void AssertConnectFailedState(
     QVERIFY(!state.connected);
     QCOMPARE(transport->SentPacketCount(), 0U);
     QVERIFY(!transport->IsConnected());
-    Q_UNUSED(expectCallback);
 }
 
 } // namespace
@@ -181,8 +166,8 @@ void AacpSessionTests::FailsWhenHandshakeSendFails()
 
     Core::Aacp::Session session{std::move(transport)};
     QVERIFY(!session.Connect(0x1234));
-    QCOMPARE(session.GetState().failureReason,
-             Core::Aacp::SessionFailureReason::HandshakeSendFailed);
+    QCOMPARE(
+        session.GetState().failureReason, Core::Aacp::SessionFailureReason::HandshakeSendFailed);
 }
 
 void AacpSessionTests::ConnectFailureWithoutCallback()
@@ -191,7 +176,7 @@ void AacpSessionTests::ConnectFailureWithoutCallback()
     transport->connectResult = false;
     auto *transportPtr = transport.get();
     Core::Aacp::Session session{std::move(transport)};
-    AssertConnectFailedState(session, transportPtr, false);
+    AssertConnectFailedState(session, transportPtr);
 }
 
 void AacpSessionTests::ConnectFailureWithCallback()
@@ -271,7 +256,7 @@ void AacpSessionTests::InterfaceDiscoveryRequiresSingleDevice()
 #endif
 }
 
-void AacpSessionTests::SerialConnectBwaitsForBlockedConnectA()
+void AacpSessionTests::SerialConnectBWaitsForBlockedConnectA()
 {
     auto transport = std::make_unique<BlockingFakeAacpTransport>();
     auto *transportPtr = transport.get();
@@ -282,21 +267,20 @@ void AacpSessionTests::SerialConnectBwaitsForBlockedConnectA()
     std::promise<void> connectBlocked;
     transportPtr->onConnectBlocked = [&connectBlocked]() { connectBlocked.set_value(); };
 
-    auto connectAFuture = std::async(std::launch::async, [&session]() {
-        return session.Connect(0x1111);
-    });
+    auto connectAFuture =
+        std::async(std::launch::async, [&session]() { return session.Connect(0x1111); });
     QVERIFY2(
         connectBlocked.get_future().wait_for(std::chrono::seconds(2)) == std::future_status::ready,
         "Connect A must reach transport gate");
 
     std::atomic<bool> connectBEnteredTransport{false};
-    auto connectBFuture = std::async(std::launch::async,
-        [&session, transportPtr, &connectBEnteredTransport]() {
-        transportPtr->onConnectBlocked = [&connectBEnteredTransport]() {
-            connectBEnteredTransport.store(true);
-        };
-        return session.Connect(0x2222);
-    });
+    auto connectBFuture =
+        std::async(std::launch::async, [&session, transportPtr, &connectBEnteredTransport]() {
+            transportPtr->onConnectBlocked = [&connectBEnteredTransport]() {
+                connectBEnteredTransport.store(true);
+            };
+            return session.Connect(0x2222);
+        });
 
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     QVERIFY2(!connectBEnteredTransport.load(), "Connect B must wait for Connect A lifecycle");
@@ -324,9 +308,8 @@ void AacpSessionTests::DisconnectWhileConnectBlocked()
     std::promise<void> connectBlocked;
     transportPtr->onConnectBlocked = [&connectBlocked]() { connectBlocked.set_value(); };
 
-    auto connectFuture = std::async(std::launch::async, [&session]() {
-        return session.Connect(0x1111);
-    });
+    auto connectFuture =
+        std::async(std::launch::async, [&session]() { return session.Connect(0x1111); });
     QVERIFY2(
         connectBlocked.get_future().wait_for(std::chrono::seconds(2)) == std::future_status::ready,
         "Connect must reach transport gate");
@@ -339,6 +322,104 @@ void AacpSessionTests::DisconnectWhileConnectBlocked()
     QVERIFY(disconnectFuture.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
     QVERIFY(!session.GetState().connected);
     QCOMPARE(transportPtr->MaxConcurrentTransportCalls(), 1);
+}
+
+void AacpSessionTests::ControlSendRejectedWhileConnectBlocked()
+{
+    auto transport = std::make_unique<BlockingFakeAacpTransport>();
+    auto *transportPtr = transport.get();
+    transportPtr->autoRespond = true;
+    transportPtr->blockedConnectAddress = 0x2222;
+    transportPtr->CloseConnectGate();
+
+    Core::Aacp::Session session{std::move(transport)};
+    QVERIFY(session.Connect(0x1111));
+    for (int i = 0; i < 200 && !session.GetState().handshakeComplete; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    QVERIFY(session.GetState().handshakeComplete);
+    transportPtr->ClearSentPackets();
+
+    std::promise<void> connectBlocked;
+    transportPtr->onConnectBlocked = [&connectBlocked]() { connectBlocked.set_value(); };
+    auto connectFuture =
+        std::async(std::launch::async, [&session]() { return session.Connect(0x2222); });
+    const bool connectReachedGate =
+        connectBlocked.get_future().wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    if (!connectReachedGate) {
+        transportPtr->OpenConnectGate();
+        connectFuture.wait();
+    }
+    QVERIFY2(connectReachedGate, "Connect B must reach the transport gate");
+
+    QVERIFY(!session.SetListeningMode(Core::Aap::ListeningMode::Transparency));
+    QCOMPARE(transportPtr->SentPacketCount(), 0U);
+
+    transportPtr->OpenConnectGate();
+    QVERIFY(connectFuture.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    QVERIFY(connectFuture.get());
+    session.Disconnect();
+}
+
+void AacpSessionTests::SendCompletesBeforeDisconnectReconnect()
+{
+    auto transport = std::make_unique<BlockingFakeAacpTransport>();
+    auto *transportPtr = transport.get();
+    transportPtr->autoRespond = true;
+    transportPtr->blockedConnectAddress = 0xFFFF;
+
+    Core::Aacp::Session session{std::move(transport)};
+    QVERIFY(session.Connect(0x1111));
+    for (int i = 0; i < 200 && !session.GetState().handshakeComplete; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    QVERIFY(session.GetState().handshakeComplete);
+
+    transportPtr->BlockNextSend();
+    auto sendFuture = std::async(std::launch::async, [&session]() {
+        return session.SetListeningMode(Core::Aap::ListeningMode::Transparency);
+    });
+    const bool sendReachedGate = transportPtr->WaitForBlockedSend(std::chrono::seconds(2));
+    if (!sendReachedGate) {
+        transportPtr->ReleaseBlockedSend();
+        sendFuture.wait();
+    }
+    QVERIFY2(sendReachedGate, "control send did not reach the transport gate");
+
+    auto reconnectFuture =
+        std::async(std::launch::async, [&session]() { return session.Connect(0x2222); });
+    const bool reconnectWaitedForSend =
+        reconnectFuture.wait_for(std::chrono::milliseconds(50)) == std::future_status::timeout;
+
+    transportPtr->ReleaseBlockedSend();
+    QVERIFY2(reconnectWaitedForSend, "reconnect crossed a control send already in progress");
+    QVERIFY(sendFuture.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    QVERIFY(sendFuture.get());
+    QVERIFY(reconnectFuture.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    QVERIFY(reconnectFuture.get());
+    QCOMPARE(transportPtr->BlockedSendAddress(), static_cast<uint64_t>(0x1111));
+    QCOMPARE(transportPtr->MaxConcurrentTransportCalls(), 1);
+    session.Disconnect();
+}
+
+void AacpSessionTests::ConnectReportsCallbackDisconnect()
+{
+    auto transport = std::make_unique<FakeAacpTransport>();
+    transport->autoRespond = false;
+
+    Core::Aacp::Session session{std::move(transport)};
+    std::atomic<bool> disconnectReturned{false};
+    session.SetOnStateChanged([&](const Core::Aacp::SessionState &state, uint64_t) {
+        if (!state.connected || disconnectReturned.load()) {
+            return;
+        }
+        session.Disconnect();
+        disconnectReturned.store(true);
+    });
+
+    QVERIFY(!session.Connect(0x1234));
+    QVERIFY(disconnectReturned.load());
+    QVERIFY(!session.GetState().connected);
 }
 
 void AacpSessionTests::ReceiveThreadCallbackDisconnectDoesNotDeadlock()
@@ -367,6 +448,86 @@ void AacpSessionTests::ReceiveThreadCallbackDisconnectDoesNotDeadlock()
     QVERIFY(!session.GetState().connected);
 }
 
+void AacpSessionTests::CallbackDisconnectVsConcurrentConnectDoesNotDeadlock()
+{
+    auto transport = std::make_unique<BlockingFakeAacpTransport>();
+    auto *transportPtr = transport.get();
+    transportPtr->autoRespond = true;
+    transportPtr->blockedConnectAddress = 0xFFFF;
+
+    Core::Aacp::Session session{std::move(transport)};
+    std::promise<void> callbackEntered;
+    std::promise<void> callbackRelease;
+    auto callbackReleaseFuture = callbackRelease.get_future().share();
+    std::atomic<bool> callbackFired{false};
+    std::atomic<bool> disconnectReturned{false};
+
+    session.SetOnStateChanged([&](const Core::Aacp::SessionState &state, uint64_t) {
+        if (!state.handshakeComplete || callbackFired.exchange(true)) {
+            return;
+        }
+        callbackEntered.set_value();
+        callbackReleaseFuture.wait();
+        session.Disconnect();
+        disconnectReturned.store(true);
+    });
+
+    QVERIFY(session.Connect(0x1111));
+    const bool callbackStarted =
+        callbackEntered.get_future().wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    if (!callbackStarted) {
+        callbackRelease.set_value();
+    }
+    QVERIFY2(callbackStarted, "receive-thread callback did not start");
+    const int cancelCountBeforeReconnect = transportPtr->CancelReceiveAttempts();
+
+    auto reconnectFuture =
+        std::async(std::launch::async, [&session]() { return session.Connect(0x2222); });
+    for (int i = 0; i < 500 && transportPtr->CancelReceiveAttempts() == cancelCountBeforeReconnect;
+         ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const bool reconnectStarted =
+        transportPtr->CancelReceiveAttempts() > cancelCountBeforeReconnect;
+    callbackRelease.set_value();
+
+    QVERIFY2(reconnectStarted, "concurrent Connect did not begin stopping the receive thread");
+    QVERIFY2(
+        reconnectFuture.wait_for(std::chrono::seconds(2)) == std::future_status::ready,
+        "Connect joined a callback that was waiting for the lifecycle mutex");
+    QVERIFY(!reconnectFuture.get());
+    QVERIFY(disconnectReturned.load());
+    QVERIFY(!session.GetState().connected);
+}
+
+void AacpSessionTests::ReceiveThreadCallbackConnectIsRejected()
+{
+    auto transport = std::make_unique<FakeAacpTransport>();
+    transport->autoRespond = true;
+
+    Core::Aacp::Session session{std::move(transport)};
+    std::atomic<bool> callbackFired{false};
+    std::atomic<bool> connectReturned{false};
+    std::atomic<bool> connectResult{true};
+
+    session.SetOnStateChanged([&](const Core::Aacp::SessionState &state, uint64_t) {
+        if (!state.handshakeComplete || callbackFired.exchange(true)) {
+            return;
+        }
+        connectResult.store(session.Connect(0x5678));
+        connectReturned.store(true);
+    });
+
+    QVERIFY(session.Connect(0x1234));
+    for (int i = 0; i < 200 && !connectReturned.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    QVERIFY(connectReturned.load());
+    QVERIFY(!connectResult.load());
+    QVERIFY(session.GetState().connected);
+    session.Disconnect();
+}
+
 void AacpSessionTests::DiscardsStaleGenerationAckAfterReconnect()
 {
     auto transport = std::make_unique<FakeAacpTransport>();
@@ -381,8 +542,7 @@ void AacpSessionTests::DiscardsStaleGenerationAckAfterReconnect()
         using namespace Core::Aap::Packets;
         if (StartsWith(packet, Connection::kHandshake)) {
             transportPtr->EnqueueResponseForGeneration(
-                1,
-                std::vector<uint8_t>(Parse::kHandshakeAck.begin(), Parse::kHandshakeAck.end()));
+                1, std::vector<uint8_t>(Parse::kHandshakeAck.begin(), Parse::kHandshakeAck.end()));
         }
     };
 

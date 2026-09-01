@@ -134,7 +134,9 @@ public:
 
     void EnqueueResponse(std::vector<uint8_t> packet)
     {
-        EnqueueResponseForGeneration(_connectionGeneration, std::move(packet));
+        std::lock_guard lock{_mutex};
+        _responses.push_back(QueuedResponse{_connectionGeneration, std::move(packet)});
+        _cv.notify_all();
     }
 
     void EnqueueResponseForGeneration(uint64_t generation, std::vector<uint8_t> packet)
@@ -162,6 +164,12 @@ public:
     {
         std::lock_guard lock{_mutex};
         return _connected;
+    }
+
+    uint64_t ConnectedAddress() const
+    {
+        std::lock_guard lock{_mutex};
+        return _address;
     }
 
     std::size_t SentPacketCount() const
