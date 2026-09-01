@@ -1,5 +1,102 @@
 # AACP Windows Validation Record
 
+## Round 6 — lifecycle linearization fixes
+
+**Base commit:** `c25ae02f60c3d1f0153103d2c474243aaafae993`
+**Date:** 2026-09-01
+**Implementation environment:** Debian x86_64, MinGW-w64 GCC 12-posix; no CMake, Qt, Wine,
+Visual Studio, WDK, Windows driver, or AirPods hardware
+
+### Scope and resulting invariants
+
+- A receive operation captures its starting epoch at registration and samples the current
+  `connectionEpoch` for final outcome classification only after blocking
+  `GetOverlappedResult(..., TRUE)` completes. A Disconnect that linearizes during the drain wins
+  over completion, timeout, cancellation, and `WAIT_FAILED`; stale bytes are not copied.
+- A pending receive enters `WaitForSingleObject` immediately. The former fixed 100 ms cancel poll
+  was removed, so `timeoutMs` no longer has an unconditional 100 ms prefix.
+- `Connect`, `Disconnect`, and `Send` linearize through `_transportCommandMutex`. A lifecycle
+  transition invalidates the old Session state and generation while holding that mutex, releases it
+  before stopping/joining the receive thread, then reacquires it for transport Connect/Disconnect.
+- A control send rechecks state and generation while owning the transport-command mutex. A command
+  admitted on an old session completes before reconnect; otherwise it is rejected.
+- A receive-thread callback may call `Disconnect`. If another lifecycle operation is already
+  joining that receive thread, the callback records a disconnect request and returns; the lifecycle
+  owner observes it after the join. Synchronous `Connect` from a receive-thread callback is rejected
+  rather than replacing/joining the current `std::jthread`.
+- A newly created receive thread waits on a stop-aware start gate until the initial state callback
+  returns. Therefore that callback may synchronously Disconnect without racing an unassigned thread,
+  and `Connect` reports the final generation/state rather than stale success.
+- Test-only `Io::SetPortForTesting` and `Io::ResetPortForTesting` declarations and definitions are
+  compiled only with `APD_AACP_BRIDGE_TEST_HOOKS`. The production DLL still exports only six C ABI
+  functions.
+
+### Executed validation
+
+The following checks were actually run in the Round 6 implementation environment:
+
+| Check | Result |
+|-------|--------|
+| Native GCC syntax compile: Session source | passed |
+| Native GCC syntax compile: `AacpSessionTests` with Qt API stubs | passed |
+| MinGW syntax compile: `AacpBridgeIoTests` with Qt API stubs | passed |
+| MinGW syntax compile: Bridge, production and test-hook variants | passed |
+| MinGW production Bridge DLL link | passed |
+| Production DLL export-table inspection | exactly 6 AACP C ABI exports |
+| Native public-API Session concurrency harness against Round 5 | all five regressions reproduced |
+| Post-format harness against Round 6, 100 runs per scenario | 500/500 passed |
+| AddressSanitizer + UndefinedBehaviorSanitizer, 10 runs per scenario | 50/50 passed |
+| `clang-format-14` on all touched C++ files | passed |
+| `git diff --check` | passed |
+
+The temporary native harness linked the real `AacpSession.cpp`, `AapPackets.cpp`, and
+`AapNotificationParser.cpp` with a deterministic Transport. It exercised only public Session APIs;
+it was not added to the repository. Round 5 produced these signals:
+
+- control during blocked Connect was accepted;
+- a blocked old-session Send completed against the reconnected address;
+- receive-callback Connect aborted with `std::system_error` (`Resource deadlock avoided`);
+- Connect reported success after its synchronous state callback disconnected the session;
+- receive-callback Disconnect racing Connect deadlocked.
+
+Round 6 returned success for all five scenarios. This harness is useful concurrency evidence, but it
+does not replace MSVC/QtTest or Windows driver validation. LeakSanitizer was disabled because it
+cannot run under this managed environment's ptrace setup.
+
+### Added/strengthened Windows Qt tests (not executed in this environment)
+
+- `AacpBridgeIoTests`: 23 Windows cases, including
+  `EpochChangesWhileGetOverlappedResultBlocked`, `DisconnectWinsWaitFailure`,
+  `DisconnectWinsImmediateStartError`, `PendingReceiveDoesNotPollBeforeWait`, and stronger
+  `StartCancelRace` ordering assertions.
+- `AacpSessionTests`: 20 Windows cases, including `ControlSendRejectedWhileConnectBlocked`,
+  `SendCompletesBeforeDisconnectReconnect`, `ReceiveThreadCallbackConnectIsRejected`, and
+  `CallbackDisconnectVsConcurrentConnectDoesNotDeadlock`; `ConnectReportsCallbackDisconnect`
+  covers synchronous callback reentrancy before the receive thread is released from its start gate.
+- `EpochRace` is bounded to 50 broad stress iterations; the exact stale-epoch window is now covered
+  by a deterministic barrier at `GetOverlappedResult(TRUE)`.
+
+### Not executed in Round 6
+
+| Item | Status |
+|------|--------|
+| CMake configure / MSVC Win32 application build | not run; CMake/Visual Studio unavailable |
+| QtTest / CTest | not run; Qt and Wine unavailable |
+| Visual Studio 2019 compatibility | not validated |
+| KMDF build / InfVerif / Inf2Cat / SDV | not repeated; WDK remains unavailable |
+| TESTSIGNING / certificate / driver install / Driver Verifier | not run |
+| GUI language-switch smoke test | not run |
+| Real AirPods packets | not run; 需真机验证 |
+
+### Required Windows follow-up
+
+Run the repository Win32 build and all six CTest targets on Windows. Record actual QtTest
+passed/failed/skipped counts and elapsed time; do not promote the expected test counts above to pass
+results. The scripted Bridge `Io::Port`, loopback, native harness, and MinGW DLL are not substitutes
+for MSVC, the signed KMDF driver, or real hardware.
+
+## Round 5 — historical record
+
 **Branch:** `cursor/librepods-aacp-integration-a590`
 **Round 5 base commit:** `7b79a12f4fa1f491b428cc325c2fdc516adcccec`
 **Date:** 2026-08-31
@@ -82,7 +179,10 @@ Record QtTest counts from `-V` runs (see validation session output below).
 | `AacpBridgeIoTests` | 19 | 0 | 0 |
 | `AacpSessionTests` | 15 | 0 | 0 |
 
-All CTest: **6/6 passed** (19.19 s). Qt DLL path required in `PATH` for direct `ctest` launch.
+Round 5 reported **6/6 passed**, but its stored 19.19-second duration conflicts with the later
+117.73-second report and with `EpochRace` taking about 110 seconds while the recorded command uses
+`--timeout 60`. The raw transcript is unavailable, so Round 5 timing/timeout claims are not treated
+as verified evidence. Qt DLL path was required in `PATH` for direct `ctest` launch.
 
 ### Stability
 
