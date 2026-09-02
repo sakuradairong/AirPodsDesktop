@@ -64,7 +64,14 @@ AACP/AAP 是 Apple 未公开的私有协议。本报告没有找到 Apple 官方
 
 LibrePods 定义 battery prefix `040004000400`、ear detection `040004000600`、metadata `040004001d`、handshake ack `01000400`、features ack `040004002b00`（[`airpods_packets.h`](https://github.com/kavishdevar/librepods/blob/b5a3eaee8fbe5a0c83c360bb0fdcd6705a59cc25/linux/airpods_packets.h#L241-L249)）。Linux 实现接受 12/22-byte battery 与 8-byte ear packet（[`main.cpp`](https://github.com/kavishdevar/librepods/blob/b5a3eaee8fbe5a0c83c360bb0fdcd6705a59cc25/linux/main.cpp#L719-L735)）。
 
-目标 `AapNotificationParser` 虽能分类这些 prefix，但会话层对 `BatteryStatus` 和 `Metadata` 直接 `break`（[`AacpSession.cpp`](https://github.com/sakuradairong/AirPodsDesktop/blob/4b564d9786b461dc48abc2716be17dba7cc3246f/Source/Core/Aacp/AacpSession.cpp#L138-L193)）。因此当前 PR **没有把 AACP 的更准确电量合并进领域状态**，不能按“已实现 AACP battery”描述。
+~~目标 `AapNotificationParser` 虽能分类这些 prefix，但会话层对 `BatteryStatus` 和 `Metadata` 直接 `break`（[`AacpSession.cpp`](https://github.com/sakuradairong/AirPodsDesktop/blob/4b564d9786b461dc48abc2716be17dba7cc3246f/Source/Core/Aacp/AacpSession.cpp#L138-L193)）。因此当前 PR **没有把 AACP 的更准确电量合并进领域状态**，不能按"已实现 AACP battery"描述。~~
+
+**Round 8 已修复 battery 与 ear detection。** `SessionState` 新增 `leftBattery` / `rightBattery` /
+`caseBattery` / `earDetection`，`PlanNotification` 对这两类通知更新状态并触发回调，
+`MergeAacpSessionState` 按 source-priority 合入 `AirPods::State`：AACP 连接时电量覆盖 BLE，断开后
+保留 BLE 作为 fallback。ear detection 的 payload 此前完全没有解析，现按 `0x00` in ear / `0x01` out
+of ear / `0x02` in case 解析，并且只有 primary 与 secondary 一致时才归因到左右耳——packet 不携带
+"哪只是 primary"，拆分读数继续沿用 BLE 的 `broadcastFrom` 归因。`Metadata` 仍然丢弃。
 
 建议测试向量至少包括：
 

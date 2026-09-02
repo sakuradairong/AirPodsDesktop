@@ -7,7 +7,23 @@ AirPodsDesktop integrates the Apple Accessory Communication Protocol (AACP) base
 - **BLE path** (existing): Proximity Pairing advertisements for battery, lid, and in-ear state.
 - **AACP path** (new): L2CAP control channel for listening modes, conversational awareness, and accurate battery notifications.
 
-When the AACP session is connected, control state from AACP takes priority over BLE.
+When the AACP session is connected, its state takes priority over BLE:
+
+- **Listening mode and conversational awareness** come only from AACP. They have no BLE equivalent,
+  so they are cleared when the session disconnects.
+- **Battery** is taken from AACP for every component the session has observed. AACP reports whole
+  percentages per component, while the BLE advertisement carries a 0-10 value that is scaled by ten,
+  so AACP is the more accurate source.
+- **In-ear state** is taken from AACP only when both buds report the same status. The ear-detection
+  packet names the primary and the secondary bud without saying which physical earphone is
+  currently primary, so a split reading keeps the BLE attribution, which knows the broadcasting pod
+  from the advertisement.
+- Battery and in-ear state are **not** cleared when the session disconnects, because the BLE path
+  remains a working fallback for them.
+
+The ear-detection status bytes are interpreted as `0x00` in ear, `0x01` out of ear, and `0x02` in
+case. That mapping comes from the LibrePods reverse-engineering work and **has not been confirmed
+against real hardware** in this repository; see `Docs/AACP-Windows-Validation.md`.
 
 ```text
 AirPodsDesktop.exe

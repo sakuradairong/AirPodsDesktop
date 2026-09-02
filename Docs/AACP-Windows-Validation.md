@@ -1,5 +1,114 @@
 # AACP Windows Validation Record
 
+## Round 8 — AACP battery and ear detection reach the domain state
+
+**Base commit:** `6666728` (Round 7 documentation)
+**Date:** 2026-09-02
+**Environment:** Debian x86_64, GCC 12 native; no CMake, Qt, MSVC, Wine, WDK, Windows driver, or
+AirPods hardware
+
+Rounds 5 through 7 hardened the bridge and Session concurrency. Round 8 closes the functional gap
+those rounds kept recording: `AapNotificationParser` classified `BatteryStatus` and `EarDetection`,
+but `Session::PlanNotification` discarded both, `SessionState` had nowhere to put them, and
+`MergeAacpSessionState` merged only listening mode and conversational awareness. The AACP battery
+values were therefore parsed and thrown away, and the ear-detection payload was never parsed at all.
+
+### What changed
+
+- `Aap::EarDetectionStatus` and `Aap::EarDetection` are new. The parser now reads the two payload
+  bytes of the 8-byte ear packet and rejects a packet whose status byte is not `0x00` in ear,
+  `0x01` out of ear, or `0x02` in case, instead of accepting the prefix and dropping the payload.
+- The battery parser rejects a component level above 100, matching the strict validation it already
+  applies to the two fixed `0x01` bytes of each component record.
+- `Aacp::SessionState` gains `leftBattery`, `rightBattery`, `caseBattery`, and `earDetection`.
+  `Aacp::BatteryLevel` carries a percentage and a charging flag.
+- `Session::PlanNotification` applies both notification kinds and raises a state callback. A packet
+  whose components are all `Disconnected` yields an empty battery list, applies nothing, and
+  deliberately raises no callback. `Metadata` is still discarded.
+- `MergeAacpSessionState` merges battery per observed component and in-ear state into
+  `AirPods::State`.
+
+### Source-priority decisions
+
+The merge follows the model recorded in `AACP-Upstream-Research.md`:
+
+- Battery from a connected AACP session overrides the BLE value for every component the session has
+  observed. A component the session never reported keeps its BLE value.
+- In-ear state is taken from AACP **only when the primary and the secondary bud agree**. The
+  ear-detection packet names the primary and the secondary bud and does not say which physical
+  earphone is primary, so a split reading cannot be attributed to left or right from this packet
+  alone. A split reading keeps the BLE attribution, which resolves the pods through the
+  advertisement's `broadcastFrom` bit.
+- A disconnected session clears listening mode and conversational awareness, which have no BLE
+  equivalent, but leaves battery and in-ear state alone, because the BLE path is a working fallback
+  for them.
+- `caseBox.isBothPodsInCase` is deliberately left to BLE. It feeds the lid-open detection together
+  with `isLidOpened`, and AACP carries no lid signal to pair with it.
+
+No GUI change was needed: the tray, taskbar, and main window already read
+`State.pods.*.battery`, `isCharging`, and `isInEar`, so the merged values flow through unchanged.
+
+### Executed validation
+
+Everything below was run on Debian with native GCC. The three test files were compiled against the
+real repository headers with a minimal QtTest stub, and the new test bodies were then executed
+directly.
+
+| Check | Result |
+|-------|--------|
+| Native GCC compile: parser, Session, packets | passed |
+| Type-check of `AapDomainTests.cpp` against real headers | passed |
+| Type-check of `AacpSessionTests.cpp` against real headers | passed |
+| Type-check of `AacpStateMergeTests.cpp` against real headers | passed |
+| `AacpStateMergeTests`, 8 cases executed natively | 8 passed |
+| `AapDomainTests` AACP subset, 6 cases executed natively | 6 passed |
+| `AacpSessionTests` AACP notification subset, 4 cases executed natively | 4 passed |
+| Public-API harness over parser, Session, and merge | 59 checks, 0 failures |
+| Harness stability, 100 runs | 100/100 passed |
+| Executed Qt test bodies, 100 runs each | 100/100 passed |
+| AddressSanitizer + UndefinedBehaviorSanitizer, 20 runs | 20/20 passed |
+| `git diff --check` | passed |
+| 100-column check on every added line | passed |
+
+Two negative controls confirm the checks are not vacuous. Compiling the harness against the
+pre-change sources fails with 28 errors, because the new state fields do not exist. Reverting only
+`PlanNotification` to its discarding behaviour, keeping the new fields so the code still builds,
+turns 9 harness checks red.
+
+LeakSanitizer stayed disabled, as in Round 6, because this managed environment's ptrace setup
+cannot run it.
+
+### Tests added to the repository
+
+- `AapDomainTests`: `ParsesEarDetectionStatusBytes`, `RejectsMalformedEarDetectionPackets`,
+  `RejectsBatteryLevelAbove100`, `DropsDisconnectedBatteryComponents`.
+- `AacpSessionTests`: `BatteryNotificationUpdatesSessionState`,
+  `EarDetectionNotificationUpdatesSessionState`,
+  `BatteryPacketWithoutUsableComponentDoesNotNotify`. The suite grows from 20 to 23 cases.
+- `AacpStateMergeTests`: `AacpBatteryOverridesBleValues`, `UnobservedBatteryComponentKeepsBleValue`,
+  `MatchingEarPairUpdatesBothPods`, `SplitEarReadingKeepsBleAttribution`,
+  `DisconnectedSessionKeepsBatteryAndEarFallback`. The suite grows from 3 to 8 cases.
+
+### Not executed in Round 8
+
+| Item | Status |
+|------|--------|
+| MSVC build, CTest, and QtTest with `APD_BUILD_TESTS=ON` | not run; no CMake, Qt, or MSVC |
+| MSVC `APD_BUILD_TESTS=OFF` shipping build and `dumpbin /exports` | still open from Round 7 |
+| GUI smoke test of the merged battery and in-ear values | not run |
+| KMDF build | not run; unchanged from the Round 6 `MSB8020` record |
+| Real AirPods packets | not run; 需真机验证 |
+
+### Assumption that needs hardware
+
+The ear-detection status mapping (`0x00` in ear, `0x01` out of ear, `0x02` in case) comes from the
+LibrePods reverse-engineering work and has not been confirmed against a real device here. If a real
+capture disagrees, the whole mapping lives in `ToEarDetectionStatus` in
+`Source/Core/Aap/AapNotificationParser.cpp` and the in-ear predicate in `ApplyAacpEarDetection` in
+`Source/Core/AirPods.cpp`, so a correction is local. Getting it backwards would invert the
+auto-pause and auto-resume behaviour driven by `Manager::OnBothInEar`, so this is worth confirming
+before the feature leaves its experimental setting.
+
 ## Round 7 — shipping export verification and invariant review
 
 **Base commit:** `a89e3eb48ac1f3b7f0ac650851acd961f8fed253`
@@ -402,4 +511,5 @@ pwsh -File Driver/kmdf/build-driver.ps1
 2. Bridge I/O tests use scripted `Io::Port`; they do not replace signed-driver or hardware
    validation.
 3. Loopback bridge tests are not real driver validation.
-4. AACP battery merge into `AirPods::State` remains incomplete.
+4. ~~AACP battery merge into `AirPods::State` remains incomplete.~~ Resolved in Round 8;
+   battery and ear detection now merge into the domain state.
