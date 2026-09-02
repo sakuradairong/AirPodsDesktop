@@ -48,6 +48,9 @@
     <Link>
       <AdditionalDependencies>%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
+    <DriverSign>
+      <FileDigestAlgorithm>sha256</FileDigestAlgorithm>
+    </DriverSign>
     <Inf>
       <TimeStamp>*</TimeStamp>
     </Inf>
@@ -64,6 +67,7 @@
   </ItemGroup>
   <ItemGroup>
     <Inf Include="ApdAacp.inf" />
+    <FilesToPackage Include="$(TargetPath)" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

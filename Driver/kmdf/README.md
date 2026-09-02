@@ -30,6 +30,12 @@ cd Driver\kmdf
 .\build-driver.ps1
 ```
 
+To build and validate the package without creating a test-signing certificate:
+
+```powershell
+.\build-driver.ps1 -SkipSigning
+```
+
 Output: `Build\Driver\x64\Release\`
 
 ## Install (development)

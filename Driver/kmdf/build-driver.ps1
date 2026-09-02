@@ -3,7 +3,8 @@ param(
     [ValidateSet('Release')]
     [string]$Configuration = 'Release',
     [ValidateSet('x64')]
-    [string]$Platform = 'x64'
+    [string]$Platform = 'x64',
+    [switch]$SkipSigning
 )
 
 $ErrorActionPreference = 'Stop'
@@ -18,8 +19,18 @@ function Find-MsBuild {
     if (Test-Path $vswhere) {
         $installPath = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -property installationPath
         if ($installPath) {
-            $msbuild = Join-Path $installPath 'MSBuild\Current\Bin\MSBuild.exe'
-            if (Test-Path $msbuild) { return $msbuild }
+            $msbuildDir = Join-Path $installPath 'MSBuild\Current\Bin'
+            $nativeMsBuild = Join-Path $msbuildDir 'amd64\MSBuild.exe'
+            $useNativeMsBuild =
+                [Environment]::Is64BitOperatingSystem -and (Test-Path $nativeMsBuild)
+            if ($useNativeMsBuild) {
+                return $nativeMsBuild
+            }
+
+            $msbuild = Join-Path $msbuildDir 'MSBuild.exe'
+            if (Test-Path $msbuild) {
+                return $msbuild
+            }
         }
     }
     throw 'MSBuild not found. Install Visual Studio 2022 with Desktop C++ and WDK.'
@@ -28,7 +39,16 @@ function Find-MsBuild {
 $msbuild = Find-MsBuild
 Write-Host "Building ApdAacp driver with $msbuild"
 
-& $msbuild $project /p:Configuration=$Configuration /p:Platform=$Platform /restore
+$msbuildArguments = @(
+    "/p:Configuration=$Configuration"
+    "/p:Platform=$Platform"
+    '/restore'
+)
+if ($SkipSigning) {
+    $msbuildArguments += '/p:EnableTestSign=false'
+}
+
+& $msbuild $project @msbuildArguments
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "Driver package output: $outDir"

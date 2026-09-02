@@ -58,6 +58,10 @@ ApdAacpEvtIoDeviceControl(
             WdfRequestComplete(Request, getStatus);
             break;
         }
+        if (outputLength < sizeof(status)) {
+            WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
+            break;
+        }
 
         RtlCopyMemory(outputBuffer, &status, sizeof(status));
         WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, sizeof(status));

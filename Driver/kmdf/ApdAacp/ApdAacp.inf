@@ -21,9 +21,9 @@ DefaultDestDir = 13
 ApdAacp.sys = 1,,
 
 [Manufacturer]
-%ManufacturerName% = Standard,NTamd64
+%ManufacturerName% = Standard,NTamd64.10.0...16299
 
-[Standard.NTamd64]
+[Standard.NTamd64.10.0...16299]
 %DeviceDesc% = ApdAacp_Device, BTHENUM\{74ec2172-0bad-4d01-8f77-997b2be0722a}
 
 [ApdAacp_Device.NT]
