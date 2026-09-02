@@ -21,6 +21,18 @@ When the AACP session is connected, its state takes priority over BLE:
 - Battery and in-ear state are **not** cleared when the session disconnects, because the BLE path
   remains a working fallback for them.
 
+### Metadata source decision
+
+`AapNotificationParser` recognizes AACP metadata and extracts a device name, model number, and
+manufacturer, but `Session::PlanNotification` intentionally does not publish those fields. The GUI
+name already comes from the paired Windows `BluetoothDevice::Name()`; if Windows returns the known
+generic name containing `Bluetooth`, the application falls back to the AirPods model name.
+
+An AACP device name could improve that fallback, but its packet layout has no parser test or real
+hardware confirmation in this repository. The experimental AACP path therefore must not override a
+valid Windows name yet. Revisit this after capturing a real metadata packet, adding strict tests for
+all three strings, and defining AACP metadata as a fallback only when the Windows name is unusable.
+
 The ear-detection status bytes are interpreted as `0x00` in ear, `0x01` out of ear, and `0x02` in
 case. That mapping comes from the LibrePods reverse-engineering work and **has not been confirmed
 against real hardware** in this repository; see `Docs/AACP-Windows-Validation.md`.

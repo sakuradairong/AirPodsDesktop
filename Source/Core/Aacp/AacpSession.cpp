@@ -497,6 +497,9 @@ Session::PlanNotification(const Aap::ParsedNotification &notification, uint64_t 
         }
         break;
     case Aap::NotificationKind::Metadata:
+        // Windows already supplies the paired device name. Keep unverified AACP identity metadata
+        // out of SessionState until a real packet confirms its layout and fallback priority.
+        [[fallthrough]];
     case Aap::NotificationKind::Unknown:
         plan.notifyState.reset();
         plan.shouldNotify = false;
