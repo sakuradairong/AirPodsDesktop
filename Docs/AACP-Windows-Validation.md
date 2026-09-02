@@ -1,5 +1,153 @@
 # AACP Windows Validation Record
 
+## Round 7 — shipping export verification and invariant review
+
+**Base commit:** `a89e3eb48ac1f3b7f0ac650851acd961f8fed253`
+**Date:** 2026-09-02
+**Environment:** Debian x86_64, MinGW-w64 GCC 12 (`-posix` thread model); no CMake, Qt, Wine,
+Visual Studio, WDK, Windows driver, or AirPods hardware
+
+Round 6 left one build question open: its MSVC validation used `APD_BUILD_TESTS=ON`, whose bridge
+DLL intentionally exports test hooks, so it was not evidence for the shipping export table, and no
+`APD_BUILD_TESTS=OFF` build had been inspected. Round 7 answers the source and CMake half of that
+question in the Linux implementation environment and leaves the MSVC half explicitly open.
+
+### Build configuration audit
+
+`apd_aacp_bridge` receives `APD_AACP_BRIDGE_TEST_HOOKS` only inside `if (APD_BUILD_TESTS)`
+(`CMakeLists.txt:356`). `Tests/CMakeLists.txt` defines the same macro on `AacpBridgeTests`,
+`AacpBridgeIoTests`, and `AacpSessionTests` so that they see the hook declarations. Every test-only
+symbol sits behind that macro:
+
+- `ApdAacp_*ForTesting` definitions: `Driver/bridge/apd_aacp_bridge.cpp:496-564`.
+- `ApdAacp_*ForTesting` declarations: the whole body of
+  `Driver/bridge/apd_aacp_bridge_test_support.h` is inside the guard.
+- `Io::SetPortForTesting` and `Io::ResetPortForTesting`: `Driver/bridge/apd_aacp_bridge_io.h:53-56`
+  and `Driver/bridge/apd_aacp_bridge_io.cpp:21-30`.
+- `APD_AACP_IO_API` expands to `__declspec(dllexport)` only when the macro is defined, so
+  `Io::GetPort` is also absent from a shipping DLL.
+
+No CMake or source change was required. The isolation Round 6 described is in place, so the
+"fix `CMakeLists.txt` if the shipping build leaks test hooks" contingency did not apply.
+
+### Executed validation
+
+| Check | Result |
+|-------|--------|
+| MinGW cross-link of the bridge without `APD_AACP_BRIDGE_TEST_HOOKS` | passed |
+| MinGW cross-link of the bridge with `APD_AACP_BRIDGE_TEST_HOOKS` | passed |
+| `objdump -p` export table, shipping variant | exactly 6 production C ABI exports |
+| `objdump -p` export table, test-hook variant | 15 exports (6 production + 9 test) |
+| Test-case inventory against the Round 6 counts | 7 / 23 / 20 confirmed in source |
+| CTest target inventory | 6 `add_test` targets, matching the recorded 6/6 |
+| `git diff --check` | passed |
+| 100-column check on the bridge, Session, and AACP test sources | passed |
+
+Shipping export table, the `APD_BUILD_TESTS=OFF` equivalent:
+
+```
+ApdAacp_CancelReceive
+ApdAacp_Connect
+ApdAacp_Disconnect
+ApdAacp_IsAvailable
+ApdAacp_Receive
+ApdAacp_Send
+```
+
+The test-hook variant additionally exports `ApdAacp_ClearInterfacePathsForTesting`,
+`ApdAacp_GetConnectionEpochForTesting`, `ApdAacp_ResetBridgeTestStateForTesting`,
+`ApdAacp_SetInterfacePathsForTesting`, `ApdAacp_SetLoopbackModeForTesting`,
+`ApdAacp_SetLoopbackReceiveDelayForTesting`, and the mangled `ApdAacpBridge::Io::GetPort`,
+`Io::SetPortForTesting`, and `Io::ResetPortForTesting`.
+
+Commands actually run:
+
+```sh
+i686-w64-mingw32-g++-posix -std=c++20 -O2 -shared -DAPD_AACP_BRIDGE_EXPORTS= \
+  -IDriver/bridge -IDriver/shared \
+  Driver/bridge/apd_aacp_bridge.cpp Driver/bridge/apd_aacp_bridge_io.cpp \
+  -o ship/apd_aacp_bridge.dll -lsetupapi -lcfgmgr32
+i686-w64-mingw32-objdump -p ship/apd_aacp_bridge.dll
+```
+
+The `-posix` suffix is required. Debian's default `i686-w64-mingw32-g++` uses the win32 thread
+model, where GCC 12 supplies no `std::mutex` or `std::condition_variable`, and the bridge then
+fails to compile for a reason unrelated to this repository.
+
+This is a cross-compiler check of the same `__declspec(dllexport)` decisions MSVC makes. It is not
+a substitute for `dumpbin /exports` on an MSVC `APD_BUILD_TESTS=OFF` build, which remains open.
+
+### Static review against the recorded invariants
+
+Confirmed by reading the current sources:
+
+- `DrainReceiveOperationOwner` is the only code that transitions `pending` from true to false.
+  `BeginReceiveOperation` only initializes the flag, and every path that observes `pending == true`
+  reaches blocking `GetOverlappedResult(..., TRUE)` before `ReleaseReceiveOperation` closes the
+  event and clears `activeReceive`.
+- `finalizeOutcome` samples `connectionEpoch` after the blocking drain returns. A stale epoch
+  yields `RemoteDisconnect` regardless of transferred bytes, so `finish()` never copies stale data
+  into the caller's buffer.
+- `forceErrorAfterDrain`, set on `WAIT_FAILED`, is applied only after the epoch test, so a
+  Disconnect that linearizes during the drain still wins over the wait failure.
+- `SubmitCancelIo` gates on `cancelIoSubmitted.exchange(true)`, so at most one `CancelIoEx` is
+  issued per operation.
+- Loopback cancel maps to `-3`, and `ApdAacp_Connect` clears the loopback cancel and remote-
+  disconnect flags through `ResetLoopbackSessionLocked`.
+- `Session::Connect`, `Session::Disconnect`, and every send path acquire `_transportCommandMutex`.
+  `WritePacket` takes it with `std::try_to_lock` and rejects the command instead of queueing it.
+- `StopReceiveThread` joins only when the caller is not the receive thread, and `Session::Connect`
+  rejects reentry from a receive-thread callback through `_receiveThreadSession`.
+- `InvokeCallback` copies the callback under `_mutex` and releases the lock before invoking it, and
+  every call site runs outside `_lifecycleMutex`.
+- The 23 Bridge I/O and 20 Session cases recorded in Round 6 exist in source. The five Round 6
+  native-harness regressions map onto `ControlSendRejectedWhileConnectBlocked`,
+  `SendCompletesBeforeDisconnectReconnect`, `ReceiveThreadCallbackConnectIsRejected`,
+  `ConnectReportsCallbackDisconnect`, and
+  `CallbackDisconnectVsConcurrentConnectDoesNotDeadlock`.
+
+Corrections to earlier records:
+
+- The `ReceivePhase` state machine described in the Round 5 section was introduced by `dc35829` and
+  removed by `96675a9`. There is no `phase` field today; the drain invariant now rests on
+  `pending`, `activeReceive`, and `drainCv`. Future rounds should not look for `phase == Finished`.
+
+Observations left unfixed, with reasons:
+
+1. `ApdAacp_CancelReceive` and `ApdAacp_Disconnect` called concurrently from two threads leave a
+   narrow window: the canceller can win `cancelIoSubmitted.exchange(true)`, be descheduled before
+   `cancelIoEx`, and resume after the owner drained, `ApdAacp_Disconnect` closed the handles, and a
+   later `ApdAacp_Connect` reopened them. The late `CancelIoEx` would then target a closed and
+   possibly recycled handle. This is unreachable through `Session`, which issues cancel and
+   disconnect from a single lifecycle thread, and it cannot be exercised or regression-tested in
+   this environment, so the code was left alone.
+2. `ApdAacp_Connect` calls `WaitForActiveReceiveDrain()` without first requesting a cancel, so it
+   can block for the remainder of a pending receive's timeout. The wait is bounded, and `Session`
+   always disconnects before connecting, so this is latency rather than a correctness defect.
+3. `Session::SetHandshakeDeadlineForTesting` is compiled unconditionally, unlike the bridge hooks.
+   It is a class method rather than a DLL export, so the shipping export table is unaffected.
+4. `apd_aacp_bridge.cpp:6` defines `APD_AACP_BRIDGE_EXPORTS`, which CMake also defines on the
+   target, so MSVC emits C4005 for that translation unit. Cosmetic; the macro is only tested with
+   `#ifdef`.
+
+### Not executed in Round 7
+
+| Item | Status |
+|------|--------|
+| MSVC `APD_BUILD_TESTS=OFF` shipping build and `dumpbin /exports` | not run; no Windows toolchain |
+| MSVC `APD_BUILD_TESTS=ON` rebuild, CTest, and QtTest counts | not run; no CMake, Qt, or MSVC |
+| Bridge and Session stability repeats | not run |
+| `clang-format` | not available in this environment |
+| KMDF build | not run; unchanged from the Round 6 `MSB8020` record |
+| TESTSIGNING, certificates, driver install, Driver Verifier | not run |
+| Real AirPods packets | not run; 需真机验证 |
+
+No source, CMake, or test file changed in Round 7, so the Round 6 Windows results remain the
+current dynamic evidence for `a89e3eb`. The outstanding Windows work is unchanged except that the
+shipping export table now has cross-compiler evidence and no longer needs a build-system fix:
+confirm the six exports with `dumpbin` under MSVC, then install the WDK and proceed with KMDF
+static analysis, signing, driver installation, and hardware validation.
+
 ## Round 6 — lifecycle linearization fixes
 
 **Base commit:** `c25ae02f60c3d1f0153103d2c474243aaafae993`
