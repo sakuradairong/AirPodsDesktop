@@ -1,5 +1,224 @@
 # AACP Windows Validation Record
 
+## Round 9 — MSVC validation of Round 8, and a concurrency regression it exposed
+
+**Base commit:** `165c2de` (Round 8)
+**Date:** 2026-09-02
+**Environment:** Windows 11 Pro 26200, Visual Studio 2022 Build Tools, MSVC 14.44.35207
+(`Hostx64/x86`), CMake 4.2.3, Qt 5.15.2 (msvc2019), vcpkg. Real AirPods paired
+(`A4:16:C0:7A:1E:B3`); no WDK and no installed AACP driver.
+
+Round 8 was implemented and validated entirely on Debian with a minimal QtTest stub, and left four
+items open: the MSVC `APD_BUILD_TESTS=ON` build and CTest run, the `APD_BUILD_TESTS=OFF` shipping
+export check inherited from Round 7, a GUI smoke test, and real hardware. Round 9 runs the first
+two on Windows, explains why the third cannot exercise Round 8 at all, and fixes a concurrency
+regression that only a real MSVC run could surface.
+
+### Build and test
+
+```powershell
+$root = "C:/Users/chena/airpodsdesktop"
+cmake -S . -B Build/Validation-Round8 -G "Visual Studio 17 2022" -A Win32 `
+  -DCMAKE_TOOLCHAIN_FILE="$root/Build/vcpkg/scripts/buildsystems/vcpkg.cmake" `
+  -DCMAKE_PREFIX_PATH="$root/Build/AirPodsDesktop-Deps/Qt/5.15.2/msvc2019" `
+  -DAPD_BUILD_TESTS=ON
+# exit code: 0 — configure 76.6 s, generate 3.7 s
+cmake --build Build/Validation-Round8 --config RelWithDebInfo --parallel 4
+# exit code: 0
+
+$env:PATH = "$root/Build/Validation-Round8/Binary;" +
+            "$root/Build/AirPodsDesktop-Deps/Qt/5.15.2/msvc2019/bin;" + $env:PATH
+ctest --test-dir Build/Validation-Round8 -C RelWithDebInfo --output-on-failure --timeout 180
+# exit code: 0 — 6/6 passed, 8.14 s
+```
+
+The only compiler diagnostic is the pre-existing `warning C4005`: `APD_AACP_BRIDGE_EXPORTS` is
+defined both by `target_compile_definitions` and by `apd_aacp_bridge.cpp:6`. It predates Round 8.
+
+QtTest case counts, from `-o <file>,xunitxml` runs, excluding `initTestCase` / `cleanupTestCase`:
+
+| Suite | Cases | Passed | Failed | Round 8 delta |
+|-------|-------|--------|--------|---------------|
+| `AirPodsDomainTests` | 17 | 17 | 0 | — |
+| `AapDomainTests` | 18 | 18 | 0 | +4 |
+| `AacpStateMergeTests` | 8 | 8 | 0 | +5 |
+| `AacpSessionTests` | 23 | 23 | 0 | +3 |
+| `AacpBridgeTests` | 7 | 7 | 0 | — |
+| `AacpBridgeIoTests` | 23 | 23 | 0 | — |
+| **Total** | **96** | **96** | **0** | **+12** |
+
+The 12 new cases match the Round 8 inventory exactly, and all 12 pass under MSVC.
+
+### Shipping export table — the Round 7 item is closed
+
+Round 7 verified the six-export shipping table with MinGW `objdump` and explicitly left the MSVC
+half open; Round 8 carried it forward. It is now verified on MSVC.
+
+```powershell
+cmake -S . -B Build/Validation-Round8-Ship -G "Visual Studio 17 2022" -A Win32 `
+  -DCMAKE_TOOLCHAIN_FILE=... -DCMAKE_PREFIX_PATH=... -DAPD_BUILD_TESTS=OFF
+cmake --build Build/Validation-Round8-Ship --config RelWithDebInfo --parallel 4
+# exit code: 0 — AirPodsDesktop.exe builds with tests disabled; no test executables produced
+dumpbin /exports Build/Validation-Round8-Ship/Binary/apd_aacp_bridge.dll
+```
+
+| Build | Exports |
+|-------|---------|
+| `APD_BUILD_TESTS=OFF` | exactly 6: `ApdAacp_CancelReceive`, `ApdAacp_Connect`, `ApdAacp_Disconnect`, `ApdAacp_IsAvailable`, `ApdAacp_Receive`, `ApdAacp_Send` |
+| `APD_BUILD_TESTS=ON` | 15: the same 6 plus 6 `ApdAacp_*ForTesting` and 3 mangled `Io::` symbols |
+
+This matches the MinGW result Round 7 recorded, on the toolchain that actually ships.
+
+### Stability, and a failure
+
+| Suite selection | Runs | Failures |
+|-----------------|------|----------|
+| `AacpStateMergeTests` + `AapDomainTests` + `AirPodsDomainTests` | 300 (`--repeat until-fail:300`) | 0 |
+| `AacpSessionTests` | 50 (`--repeat until-fail:50`) | **1** |
+
+`AacpSessionTests` failed on roughly the eleventh repeat:
+
+```text
+FAIL!  : AacpSessionTests::DisconnectWhileConnectBlocked() 'connectFuture.get()' returned FALSE. ()
+Totals: 24 passed, 1 failed, 0 skipped, 0 blacklisted, 6581ms
+```
+
+All three Round 8 cases passed in that same run. The failing case is
+`DisconnectWhileConnectBlocked`, added in Round 6 by `3c1b863` and untouched by Round 8.
+
+### The race, and Round 8's effect on it
+
+`Session::Connect` computes its result **after** releasing `_lifecycleMutex`
+(`Source/Core/Aacp/AacpSession.cpp:201`):
+
+```cpp
+return success && _deviceGeneration.load() == deviceGeneration && GetState().connected;
+```
+
+`success` is set inside the critical section. Between releasing the lock and evaluating this
+expression, the `Disconnect()` waiting on `_lifecycleMutex` can acquire it, increment
+`_deviceGeneration`, and reset `_state`, so the expression collapses to false. That line was
+introduced by `3c1b863`, which deliberately made `Connect` report failure when a concurrent
+`Disconnect` supersedes it. `DisconnectWhileConnectBlocked` asserts the opposite —
+`QVERIFY(connectFuture.get())` — so the test and the implementation disagree, and the winner is
+decided by a lock-acquisition race.
+
+The race predates Round 8, but Round 8 made it far more likely. Both binaries were run
+alternately, 300 isolated repeats of the single case each, under identical machine conditions:
+
+| Build | Failures | Rate |
+|-------|----------|------|
+| `6666728` (pre-Round-8) | 2 / 300 | 0.7 % |
+| `165c2de` (Round 8) | 37 / 300 | 12.3 % |
+
+Roughly an eighteen-fold increase. The likely mechanism is that Round 8 added four `std::optional`
+members to `SessionState`, so the `InvokeCallback` copy and the `GetState()` copy in the return
+expression both grew, widening the window between releasing the lock and reading the state. The
+measurement is reliable; the mechanism is inference and has not been isolated further.
+
+This reconciles the Round 6 record rather than contradicting it. At 0.7 % per run, fifty clean
+repeats is the expected outcome — roughly a 70 % chance of seeing no failure at all — so Round 6
+reporting 50/0 on pre-Round-8 code was not luck to be doubted. Round 8 is what changed.
+
+### The fix, and what the first attempt got wrong
+
+The obvious fix — compute the result inside the lifecycle lock and return it — is wrong, and the
+suite says so immediately. It makes `ConnectReportsCallbackDisconnect` fail on its
+`QVERIFY(!session.Connect(0x1234))`. That test installs a state callback which calls
+`session.Disconnect()` as soon as it observes `connected`, and `InvokeCallback` runs *after* the
+lifecycle lock is released. Evaluating the result before the callback therefore reports success for
+a connect the callback has just torn down.
+
+So the two tests do not merely disagree; they pin two different requirements:
+
+| Disconnect origin | Required `Connect` result | Pinned by |
+|-------------------|---------------------------|-----------|
+| The state callback, re-entrantly on the calling thread | `false` | `ConnectReportsCallbackDisconnect` |
+| Another thread, racing after the lock is released | `true` | `DisconnectWhileConnectBlocked` |
+
+Generation numbers cannot tell these apart — both bump `_deviceGeneration`, and in
+`DisconnectWhileConnectBlocked` the external `Disconnect` is unblocked at exactly the moment the
+callback would run. What distinguishes them is *which thread* issues the disconnect. The applied
+fix therefore does both halves:
+
+- `Connect` computes `result` while still holding `_lifecycleMutex`, so an unrelated thread's
+  `Disconnect` can no longer turn a completed connect into a reported failure.
+- A new thread-local pair, `_connectCallbackSession` and `_connectCallbackDisconnected`, is set
+  around the `InvokeCallback` call. `Disconnect` sets the flag only when
+  `_connectCallbackSession == this`, which — being thread-local — is true only on the very thread
+  currently running that callback. `Connect` then forces `result` to false.
+
+After the fix, with the unfixed `6666728` build interleaved as a negative control:
+
+| Build | `DisconnectWhileConnectBlocked` failures |
+|-------|------------------------------------------|
+| `6666728` unfixed (control) | 4 / 300 |
+| `165c2de` + fix | **0 / 300** |
+
+| Check after the fix | Result |
+|---------------------|--------|
+| Full CTest | 6/6 passed, 8.19 s |
+| `AacpSessionTests --repeat until-fail:50` | 50 runs, 0 failures (321.8 s) |
+| `DisconnectWhileConnectBlocked`, isolated | 0 / 250 |
+| `ConnectReportsCallbackDisconnect`, isolated | 0 / 250 |
+| `CallbackDisconnectVsConcurrentConnectDoesNotDeadlock`, isolated | 0 / 250 |
+| `ReceiveThreadCallbackDisconnectDoesNotDeadlock`, isolated | 0 / 250 |
+
+The control still failing in the same interleaved batch is what makes the 0/300 meaningful: the
+race is still being exercised, the fixed build simply no longer loses it.
+
+### Why the GUI smoke test cannot validate Round 8
+
+`Core::AirPods::Manager` gates the whole AACP path on `_aacpSession.IsAvailable()`
+(`Source/Core/AirPods.cpp:403`), which reaches `ApdAacp_IsAvailable` and then
+`OpenDriverDeviceLocked` — the KMDF driver's device interface. With no driver installed the
+session never connects, and `MergeAacpSessionState` returns at its `!sessionState.connected` guard
+before any Round 8 code runs. A GUI launch would therefore display BLE values only, which Round 8
+did not change.
+
+It also has a cost. The application persists settings through
+`QSettings{UserScope, ProgramName, ProgramName}` (`Source/Core/SettingsRepository.cpp:45`), which
+is `HKCU\Software\AirPodsDesktop\AirPodsDesktop` — the same key the installed release at
+`C:\Program Files (x86)\AirPodsDesktop\AirPodsDesktop.exe` uses. That key currently holds live
+settings including `auto_run: true`, so running a build-directory binary risks repointing the
+`Run` entry away from the installed application. The smoke test was skipped as unable to exercise
+the change under test and not free of side effects.
+
+### Other checks
+
+| Check | Result |
+|-------|--------|
+| `git diff --check` over `6666728..165c2de` | clean |
+| Added lines over 100 columns | none |
+| `clang-format` 19.1.5 available at `VC\Tools\Llvm\x64\bin` | found; see below |
+| WDK `WindowsKernelModeDriver10.0` toolset | absent; only `v141`, `v142`, `v143` installed |
+
+`clang-format` is now locatable, correcting the Round 5 note that recorded it as not found, but it
+is not a usable gate at this version. The repository is already non-conforming under 19.1.5
+before Round 8 — `Tests/AapDomainTests.cpp` alone has 15 pre-existing violations — and the diffs
+it wants are re-wraps of the semantically grouped packet byte literals, which would reduce
+readability and churn untouched lines. No reformatting was applied. Pinning the version the
+project was formatted with is a prerequisite for using it in CI.
+
+The KMDF `MSB8020` record from Round 6 stands. It was confirmed by enumerating the installed
+platform toolsets and the absence of `Windows Kits\10\Include\10.0.26100.0\km`, not by re-running
+`build-driver.ps1`.
+
+### Not executed in Round 9
+
+| Item | Status |
+|------|--------|
+| GUI smoke test | skipped deliberately; cannot reach Round 8 code, and touches live user settings |
+| KMDF build, InfVerif, Inf2Cat, SDV, driver install, Driver Verifier | still blocked; WDK absent |
+| Real AirPods AACP packets | blocked by the **missing driver**, not by missing hardware |
+| VS 2019 generator smoke, GUI language-switch test | not run |
+
+The hardware caveat is worth restating precisely, because earlier rounds recorded it as
+"需真机验证". Real AirPods are paired with this machine. What blocks a real AACP capture — and
+therefore confirmation of the `0x00` in ear / `0x01` out of ear / `0x02` in case mapping Round 8
+took from LibrePods — is that the AACP driver is neither built nor installed. Hardware is no
+longer the constraint; the WDK and a signed driver are.
+
 ## Round 8 — AACP battery and ear detection reach the domain state
 
 **Base commit:** `6666728` (Round 7 documentation)
@@ -502,8 +721,8 @@ pwsh -File Driver/kmdf/build-driver.ps1
 | Certificate import | 未执行 |
 | Driver install/uninstall | 未执行 |
 | Driver Verifier | 未执行 |
-| Real AirPods control packets | 未执行，需真机验证 |
-| `clang-format` | not found in PATH / VS search (record below) |
+| Real AirPods control packets | 未执行。Round 9 更正了阻塞原因：真机已配对，缺的是驱动 |
+| `clang-format` | ~~not found in PATH / VS search~~ Round 9 在 `VC\Tools\Llvm\x64\bin` 找到 19.1.5；仓库基线本就不符合该版本，未用作门禁 |
 
 ## Remaining Risks
 
@@ -513,3 +732,9 @@ pwsh -File Driver/kmdf/build-driver.ps1
 3. Loopback bridge tests are not real driver validation.
 4. ~~AACP battery merge into `AirPods::State` remains incomplete.~~ Resolved in Round 8;
    battery and ear detection now merge into the domain state.
+5. ~~`AacpSessionTests::DisconnectWhileConnectBlocked` is flaky, measured at 0.7 % before Round 8
+   and 12.3 % at `165c2de`.~~ Fixed in Round 9: `Connect` decides its result inside the lifecycle
+   lock, and a thread-local marker keeps a callback-issued `Disconnect` reporting failure. 0/300
+   with the unfixed build still failing 4/300 as a control.
+6. ~~The shipping export table is unverified on MSVC.~~ Resolved in Round 9; the
+   `APD_BUILD_TESTS=OFF` build exports exactly the six production C ABI functions.
