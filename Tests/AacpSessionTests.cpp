@@ -47,6 +47,7 @@ private Q_SLOTS:
     void ReceiveThreadCallbackConnectIsRejected();
     void DiscardsStaleGenerationAckAfterReconnect();
     void BatteryNotificationUpdatesSessionState();
+    void HeadsetBatteryUpdatesBothChannels();
     void EarDetectionNotificationUpdatesSessionState();
     void BatteryPacketWithoutUsableComponentDoesNotNotify();
 };
@@ -656,6 +657,36 @@ void AacpSessionTests::BatteryNotificationUpdatesSessionState()
     QVERIFY(state.caseBattery.has_value());
     QCOMPARE(state.caseBattery->level, static_cast<uint8_t>(0x33));
     QVERIFY(sawBattery.load());
+
+    session.Disconnect();
+}
+
+void AacpSessionTests::HeadsetBatteryUpdatesBothChannels()
+{
+    auto transport = std::make_unique<FakeAacpTransport>();
+    transport->autoRespond = true;
+    auto *transportPtr = transport.get();
+    Core::Aacp::Session session{std::move(transport)};
+
+    QVERIFY(session.Connect(0x1234));
+    WaitForHandshake(session);
+    QVERIFY(session.GetState().handshakeComplete);
+
+    // Headset 100%, charging. Single-body models expose one component for both GUI channels.
+    transportPtr->EnqueueResponse(
+        {0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x01, 0x01, 0x01, 0x64, 0x01, 0x01});
+    for (int i = 0; i < 200 && !session.GetState().leftBattery.has_value(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    const auto state = session.GetState();
+    QVERIFY(state.leftBattery.has_value());
+    QVERIFY(state.rightBattery.has_value());
+    QCOMPARE(state.leftBattery->level, static_cast<uint8_t>(100));
+    QCOMPARE(state.rightBattery->level, static_cast<uint8_t>(100));
+    QVERIFY(state.leftBattery->charging);
+    QVERIFY(state.rightBattery->charging);
+    QVERIFY(!state.caseBattery.has_value());
 
     session.Disconnect();
 }
