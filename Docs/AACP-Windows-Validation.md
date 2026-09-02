@@ -1,5 +1,135 @@
 # AACP Windows Validation Record
 
+## Round 11 — WDK 26100 build and driver-package validation
+
+**Base commit:** `3c7541f` (Round 10)
+**Date:** 2026-09-03
+**Environment:** Windows build 26200.8875, Visual Studio 2022 Build Tools 17.14.29,
+MSVC 14.44.35207, Windows SDK 10.0.26100.0, WDK 10.1.26100.6584, KMDF 1.33,
+CMake/CTest 4.2.3-msvc3, Qt 5.15.2 (msvc2019), and vcpkg. Real AirPods remain
+paired but were not accessed. No AACP driver is installed.
+
+Round 11 installs the supported WDK for the existing VS2022 and 26100 SDK, closes the
+`MSB8020` build blocker, and runs the driver build, InfVerif, Inf2Cat, and Microsoft driver
+code analysis. It stops at the signing boundary: no certificate was imported, TESTSIGNING was
+not enabled, and the driver was not installed or loaded.
+
+### WDK and Visual Studio setup
+
+The exact WinGet package was queried before installation and resolved to
+`Microsoft.WindowsWDK.10.0.26100` version `10.1.26100.6584`. It was then installed with
+WinGet. The installer completed successfully with no restart request.
+
+Visual Studio 17.11 and later supplies the WDK integration as a Visual Studio Installer
+component. The component name in Microsoft's full-IDE sample configuration,
+`Component.Microsoft.Windows.DriverKit`, does not select the Build Tools SKU variant. The first
+silent modification returned zero but left the toolset absent; its installer log showed the
+Build Tools-specific package as not selected. A user-approved elevated modification with
+`Component.Microsoft.Windows.DriverKit.BuildTools` installed the correct component. The
+x64/x86 Spectre-mitigated runtime component requested with the modifications was also installed.
+
+Post-install probes actually returned:
+
+| Probe | Result |
+|-------|--------|
+| `winget list --id Microsoft.WindowsWDK.10.0.26100` | `10.1.26100.6584` |
+| `Include\10.0.26100.0\km` | present |
+| `Lib\10.0.26100.0\km\x64` | present |
+| KMDF 1.33 headers and libraries | present |
+| `WindowsKernelModeDriver10.0` | registered for ARM64, Win32, and x64 |
+| InfVerif | x64 and ARM64 tools present |
+| Inf2Cat | x86 tool present |
+| SDV | no command and no installed executable |
+
+### Build blockers exposed by the real WDK
+
+The first build no longer failed with `MSB8020`. It identified the WDK toolset and KMDF 1.33,
+compiled all four driver sources, and linked `ApdAacp.sys`. Four independent packaging issues
+then became visible:
+
+1. `build-driver.ps1` selected 32-bit MSBuild, but WDK 26100 installs `InfVerif.dll` only for
+   x64 and ARM64. The DPVerifier task therefore failed while loading `x86\InfVerif.dll`.
+   The script now prefers native x64 MSBuild on a 64-bit OS and retains the old path as a
+   fallback.
+2. InfVerif error 1199 rejected `DIRID 13` for a model section that also allowed Windows builds
+   older than 16299. The manufacturer and models sections now use
+   `NTamd64.10.0...16299`, the first Windows build that supports this destination.
+3. Inf2Cat found the INF but not `ApdAacp.sys` in its package directory. The project now lists
+   `$(TargetPath)` in `FilesToPackage`, so both files are copied before catalog generation.
+4. WDK 26100 SignTool requires an explicit file digest algorithm. `DriverSign` now specifies
+   SHA-256. The emitted TestSign command included `/fd sha256`; no signature was produced because
+   the managed runner could not add the generated certificate to the personal certificate store.
+
+The build script gains `-SkipSigning` for reproducible compilation and package validation before
+the user-controlled signing step. Its default behavior is unchanged.
+
+### Code Analysis for Drivers
+
+The first Microsoft C++ analysis run used WDK's `DriverMinimumRules.ruleset` and reported one
+project warning:
+
+```text
+Queue.c(62): warning C6386: possible 24-byte write past outputLength
+```
+
+`WdfRequestRetrieveOutputBuffer` was already called with `sizeof(APD_AACP_STATUS)` as its minimum,
+so a successful call guarantees the required capacity. An explicit `outputLength` check was added
+before `RtlCopyMemory` as a defensive boundary and to make the invariant visible to the analyzer.
+The second full analysis completed with no project-source warnings or errors.
+
+Both analysis runs emitted the same 20 diagnostics from the MSVC `vcruntime.h` / `stdint.h` and
+WDK `km\crt\crtdefs.h` interaction: four source files each report one C4083 and three C4005
+macro redefinitions plus one C4083 in `stdint.h`. They are toolchain-header diagnostics, not
+findings in the driver source.
+
+### Executed validation
+
+```powershell
+pwsh -File Driver/kmdf/build-driver.ps1 -SkipSigning
+# exit code: 0 — x64 Release, KMDF 1.33; Inf2Cat completed
+
+InfVerif.exe /v /h Build/Driver/x64/Release/ApdAacp/ApdAacp.inf
+# exit code: 0 — INF is VALID
+
+Inf2Cat.exe /driver:Build/Driver/x64/Release/ApdAacp /os:10_X64 /uselocaltime
+# exit code: 0 — no errors or warnings; catalog generated
+
+MSBuild.exe Driver/kmdf/ApdAacp/ApdAacp.vcxproj /t:Rebuild `
+  /p:Configuration=Release /p:Platform=x64 /p:EnableTestSign=false `
+  /p:RunCodeAnalysis=true /p:EnableMicrosoftCodeAnalysis=true
+# exit code: 0 — no project-source analysis warnings after the fix
+```
+
+| Check | Result |
+|-------|--------|
+| x64 Release unsigned build and package | passed |
+| Standalone InfVerif `/h` | passed; `INF is VALID` |
+| Standalone Inf2Cat | passed; no errors or warnings |
+| Microsoft driver code analysis | passed; no project-source findings after the fix |
+| Incremental Win32 application build | passed |
+| CTest | 6/6 passed, 8.02 s |
+| QtTest inventory | 98 cases: 98 passed, 0 failed |
+| `git diff --check` | passed |
+| Added lines over 100 columns | none |
+
+The unsigned package directory contains `ApdAacp.sys` (14,848 bytes), the stamped
+`ApdAacp.inf` (1,409 bytes), and `apdaacp.cat` (1,159 bytes). The catalog is generated but not
+signed.
+
+### Signing boundary and not executed in Round 11
+
+| Item | Status |
+|------|--------|
+| Default TestSign build | attempted; certificate-store access was denied, so no signed output |
+| SDV analysis | not run; WDK 26100 does not provide SDV |
+| CodeQL | not run; outside this round's requested Code Analysis for Drivers check |
+| Certificate import or trust | not run; matching personal or machine certificates remain zero |
+| TESTSIGNING or BCD change | not run |
+| Driver install, service start, or device load | not run |
+| Driver Verifier | not run; reserved until the user installs the signed driver |
+| Real ear, battery, or metadata packets | not run; no installed driver |
+| GUI smoke test | not run; it would touch the installed release's settings |
+
 ## Round 10 — nested callback context, metadata audit, and headset coverage
 
 **Base commit:** `c67aa94` (Round 9)
@@ -899,7 +1029,9 @@ pwsh -File Driver/kmdf/build-driver.ps1
 
 ## Remaining Risks
 
-1. KMDF build requires WDK installation before InfVerif/Inf2Cat/SDV can run.
+1. ~~KMDF build requires WDK installation before InfVerif/Inf2Cat/SDV can run.~~ Resolved in
+   Round 11: WDK 10.1.26100.6584 is installed, the unsigned x64 package builds, and InfVerif plus
+   Inf2Cat pass. SDV is not present in WDK 26100 and is no longer a runnable prerequisite.
 2. Bridge I/O tests use scripted `Io::Port`; they do not replace signed-driver or hardware
    validation.
 3. Loopback bridge tests are not real driver validation.
