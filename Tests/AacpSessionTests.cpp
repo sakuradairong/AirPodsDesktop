@@ -45,9 +45,26 @@ private Q_SLOTS:
     void CallbackDisconnectVsConcurrentConnectDoesNotDeadlock();
     void ReceiveThreadCallbackConnectIsRejected();
     void DiscardsStaleGenerationAckAfterReconnect();
+    void BatteryNotificationUpdatesSessionState();
+    void EarDetectionNotificationUpdatesSessionState();
+    void BatteryPacketWithoutUsableComponentDoesNotNotify();
 };
 
 namespace {
+
+void WaitForHandshake(Core::Aacp::Session &session)
+{
+    for (int i = 0; i < 200 && !session.GetState().handshakeComplete; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+}
+
+// Left 0x55 discharging, right 0x44 charging, case 0x33 discharging.
+std::vector<uint8_t> MakeBatteryPacket()
+{
+    return {0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x03, 0x04, 0x01, 0x55, 0x02, 0x01,
+            0x02, 0x01, 0x44, 0x01, 0x01, 0x08, 0x01, 0x33, 0x02, 0x01};
+}
 
 void AssertConnectFailedState(Core::Aacp::Session &session, FakeAacpTransport *transport)
 {
@@ -563,6 +580,104 @@ void AacpSessionTests::DiscardsStaleGenerationAckAfterReconnect()
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     QVERIFY(session.GetState().handshakeComplete);
+    session.Disconnect();
+}
+
+void AacpSessionTests::BatteryNotificationUpdatesSessionState()
+{
+    auto transport = std::make_unique<FakeAacpTransport>();
+    transport->autoRespond = true;
+    auto *transportPtr = transport.get();
+    Core::Aacp::Session session{std::move(transport)};
+
+    std::atomic<bool> sawBattery{false};
+    session.SetOnStateChanged([&](const Core::Aacp::SessionState &state, uint64_t) {
+        if (state.leftBattery.has_value()) {
+            sawBattery.store(true);
+        }
+    });
+
+    QVERIFY(session.Connect(0x1234));
+    WaitForHandshake(session);
+    QVERIFY(session.GetState().handshakeComplete);
+
+    transportPtr->EnqueueResponse(MakeBatteryPacket());
+    for (int i = 0; i < 200 && !session.GetState().leftBattery.has_value(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    const auto state = session.GetState();
+    QVERIFY(state.leftBattery.has_value());
+    QCOMPARE(state.leftBattery->level, static_cast<uint8_t>(0x55));
+    QVERIFY(!state.leftBattery->charging);
+    QVERIFY(state.rightBattery.has_value());
+    QCOMPARE(state.rightBattery->level, static_cast<uint8_t>(0x44));
+    QVERIFY(state.rightBattery->charging);
+    QVERIFY(state.caseBattery.has_value());
+    QCOMPARE(state.caseBattery->level, static_cast<uint8_t>(0x33));
+    QVERIFY(sawBattery.load());
+
+    session.Disconnect();
+}
+
+void AacpSessionTests::EarDetectionNotificationUpdatesSessionState()
+{
+    auto transport = std::make_unique<FakeAacpTransport>();
+    transport->autoRespond = true;
+    auto *transportPtr = transport.get();
+    Core::Aacp::Session session{std::move(transport)};
+
+    std::atomic<bool> sawEarDetection{false};
+    session.SetOnStateChanged([&](const Core::Aacp::SessionState &state, uint64_t) {
+        if (state.earDetection.has_value()) {
+            sawEarDetection.store(true);
+        }
+    });
+
+    QVERIFY(session.Connect(0x1234));
+    WaitForHandshake(session);
+    QVERIFY(session.GetState().handshakeComplete);
+
+    transportPtr->EnqueueResponse({0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x00});
+    for (int i = 0; i < 200 && !session.GetState().earDetection.has_value(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    const auto state = session.GetState();
+    QVERIFY(state.earDetection.has_value());
+    QCOMPARE(state.earDetection->primary, Core::Aap::EarDetectionStatus::InEar);
+    QCOMPARE(state.earDetection->secondary, Core::Aap::EarDetectionStatus::InEar);
+    QVERIFY(sawEarDetection.load());
+
+    session.Disconnect();
+}
+
+void AacpSessionTests::BatteryPacketWithoutUsableComponentDoesNotNotify()
+{
+    auto transport = std::make_unique<FakeAacpTransport>();
+    transport->autoRespond = true;
+    auto *transportPtr = transport.get();
+    Core::Aacp::Session session{std::move(transport)};
+
+    std::atomic<int> callbackCount{0};
+    session.SetOnStateChanged(
+        [&](const Core::Aacp::SessionState &, uint64_t) { callbackCount.fetch_add(1); });
+
+    QVERIFY(session.Connect(0x1234));
+    WaitForHandshake(session);
+    QVERIFY(session.GetState().handshakeComplete);
+
+    const int baseline = callbackCount.load();
+
+    // Every component reports Disconnected, so the parser yields an empty battery list and the
+    // session has nothing to apply.
+    transportPtr->EnqueueResponse(
+        {0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x01, 0x04, 0x01, 0x55, 0x04, 0x01});
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    QCOMPARE(callbackCount.load(), baseline);
+    QVERIFY(!session.GetState().leftBattery.has_value());
+
     session.Disconnect();
 }
 

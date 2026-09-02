@@ -25,6 +25,10 @@ private Q_SLOTS:
     void RejectsOversizedControlPackets();
     void ParsesBatteryNotifications12And17Bytes();
     void ParsesEarDetectionPacket();
+    void ParsesEarDetectionStatusBytes();
+    void RejectsMalformedEarDetectionPackets();
+    void RejectsBatteryLevelAbove100();
+    void DropsDisconnectedBatteryComponents();
     void RenameDoesNotSplitUtf8Codepoint();
 };
 
@@ -172,6 +176,51 @@ void AapDomainTests::RenameDoesNotSplitUtf8Codepoint()
     const auto packet = Core::Aap::Packets::Rename::ForName(name);
     QCOMPARE(static_cast<int>(packet[7]), 32);
     QCOMPARE(packet.size(), 7U + 2U + 32U);
+}
+
+void AapDomainTests::ParsesEarDetectionStatusBytes()
+{
+    std::vector<uint8_t> bothInEar = {0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x00};
+    const auto inEar = Core::Aap::NotificationParser::Parse(bothInEar);
+    QVERIFY(inEar.has_value());
+    QVERIFY(inEar->earDetection.has_value());
+    QCOMPARE(inEar->earDetection->primary, Core::Aap::EarDetectionStatus::InEar);
+    QCOMPARE(inEar->earDetection->secondary, Core::Aap::EarDetectionStatus::InEar);
+
+    std::vector<uint8_t> mixed = {0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x01, 0x02};
+    const auto split = Core::Aap::NotificationParser::Parse(mixed);
+    QVERIFY(split.has_value());
+    QCOMPARE(split->earDetection->primary, Core::Aap::EarDetectionStatus::OutOfEar);
+    QCOMPARE(split->earDetection->secondary, Core::Aap::EarDetectionStatus::InCase);
+}
+
+void AapDomainTests::RejectsMalformedEarDetectionPackets()
+{
+    std::vector<uint8_t> unknownStatus = {0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x03, 0x00};
+    QVERIFY(!Core::Aap::NotificationParser::Parse(unknownStatus).has_value());
+
+    std::vector<uint8_t> truncated = {0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00};
+    QVERIFY(!Core::Aap::NotificationParser::Parse(truncated).has_value());
+
+    std::vector<uint8_t> overlong = {0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00};
+    QVERIFY(!Core::Aap::NotificationParser::Parse(overlong).has_value());
+}
+
+void AapDomainTests::RejectsBatteryLevelAbove100()
+{
+    std::vector<uint8_t> packet = {0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x01,
+                                   0x04, 0x01, 0x65, 0x02, 0x01};
+    QVERIFY(!Core::Aap::NotificationParser::Parse(packet).has_value());
+}
+
+void AapDomainTests::DropsDisconnectedBatteryComponents()
+{
+    std::vector<uint8_t> packet = {0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x01,
+                                   0x04, 0x01, 0x55, 0x04, 0x01};
+    const auto notification = Core::Aap::NotificationParser::Parse(packet);
+    QVERIFY(notification.has_value());
+    QCOMPARE(notification->kind, Core::Aap::NotificationKind::BatteryStatus);
+    QVERIFY(notification->batteries.empty());
 }
 
 QTEST_GUILESS_MAIN(AapDomainTests)
