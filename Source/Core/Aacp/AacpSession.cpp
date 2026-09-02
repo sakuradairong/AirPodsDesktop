@@ -22,6 +22,35 @@ struct ReceiveStartGate {
     bool open{false};
 };
 
+struct ConnectCallbackContext;
+thread_local ConnectCallbackContext *activeConnectCallback = nullptr;
+
+struct ConnectCallbackContext {
+    explicit ConnectCallbackContext(Session *currentSession)
+        : session{currentSession}, previous{activeConnectCallback}
+    {
+        activeConnectCallback = this;
+    }
+
+    ~ConnectCallbackContext()
+    {
+        activeConnectCallback = previous;
+    }
+
+    Session *session;
+    ConnectCallbackContext *previous;
+    bool disconnected{false};
+};
+
+void MarkConnectCallbackDisconnected(Session *session)
+{
+    for (auto *context = activeConnectCallback; context != nullptr; context = context->previous) {
+        if (context->session == session) {
+            context->disconnected = true;
+        }
+    }
+}
+
 bool ApplyBatteryComponents(
     SessionState &state, const std::vector<Aap::BatteryComponent> &batteries)
 {
@@ -59,8 +88,6 @@ bool ApplyBatteryComponents(
 } // namespace
 
 thread_local Session *Session::_receiveThreadSession = nullptr;
-thread_local Session *Session::_connectCallbackSession = nullptr;
-thread_local bool Session::_connectCallbackDisconnected = false;
 
 Session::Session(std::unique_ptr<Transport> transport) : _transport{std::move(transport)} {}
 
@@ -202,21 +229,15 @@ bool Session::Connect(uint64_t bluetoothAddress)
     }
 
     {
-        // A Disconnect the callback issues re-entrantly on this thread still has to make Connect
-        // report failure; one another thread issues concurrently must not, because it supersedes a
-        // connect that did complete.
-        Session *const previousSession = _connectCallbackSession;
-        const bool previousDisconnected = _connectCallbackDisconnected;
-        _connectCallbackSession = this;
-        _connectCallbackDisconnected = false;
+        // A Disconnect from this callback stack still has to make Connect report failure; one
+        // another thread issues concurrently must not, because it supersedes a completed connect.
+        ConnectCallbackContext callbackContext{this};
 
         InvokeCallback(notifyState, deviceGeneration);
 
-        if (_connectCallbackDisconnected) {
+        if (callbackContext.disconnected) {
             result = false;
         }
-        _connectCallbackSession = previousSession;
-        _connectCallbackDisconnected = previousDisconnected;
     }
 
     if (receiveStartGate) {
@@ -231,11 +252,8 @@ bool Session::Connect(uint64_t bluetoothAddress)
 
 void Session::Disconnect()
 {
-    // Thread-local, so this is only ever set when the caller is the very thread currently running
-    // Connect's state callback.
-    if (_connectCallbackSession == this) {
-        _connectCallbackDisconnected = true;
-    }
+    // Thread-local contexts distinguish callback-stack reentrancy from another thread's race.
+    MarkConnectCallbackDisconnected(this);
 
     if (_receiveThreadSession == this) {
         DisconnectFromReceiveThread();

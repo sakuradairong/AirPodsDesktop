@@ -41,6 +41,7 @@ private Q_SLOTS:
     void ControlSendRejectedWhileConnectBlocked();
     void SendCompletesBeforeDisconnectReconnect();
     void ConnectReportsCallbackDisconnect();
+    void NestedConnectCallbackDisconnectsOuterSession();
     void ReceiveThreadCallbackDisconnectDoesNotDeadlock();
     void CallbackDisconnectVsConcurrentConnectDoesNotDeadlock();
     void ReceiveThreadCallbackConnectIsRejected();
@@ -437,6 +438,45 @@ void AacpSessionTests::ConnectReportsCallbackDisconnect()
     QVERIFY(!session.Connect(0x1234));
     QVERIFY(disconnectReturned.load());
     QVERIFY(!session.GetState().connected);
+}
+
+void AacpSessionTests::NestedConnectCallbackDisconnectsOuterSession()
+{
+    auto transportA = std::make_unique<FakeAacpTransport>();
+    transportA->autoRespond = false;
+    auto transportB = std::make_unique<FakeAacpTransport>();
+    transportB->autoRespond = false;
+
+    Core::Aacp::Session sessionA{std::move(transportA)};
+    Core::Aacp::Session sessionB{std::move(transportB)};
+    bool nestedConnectReturned = false;
+    bool nestedConnectResult = false;
+    bool nestedDisconnectCalled = false;
+
+    sessionB.SetOnStateChanged([&](const Core::Aacp::SessionState &state, uint64_t) {
+        if (!state.connected || nestedDisconnectCalled) {
+            return;
+        }
+        nestedDisconnectCalled = true;
+        sessionA.Disconnect();
+    });
+    sessionA.SetOnStateChanged([&](const Core::Aacp::SessionState &state, uint64_t) {
+        if (!state.connected || nestedConnectReturned) {
+            return;
+        }
+        nestedConnectResult = sessionB.Connect(0x5678);
+        nestedConnectReturned = true;
+    });
+
+    const bool outerConnectResult = sessionA.Connect(0x1234);
+
+    QVERIFY(nestedConnectReturned);
+    QVERIFY(nestedConnectResult);
+    QVERIFY(nestedDisconnectCalled);
+    QVERIFY(!outerConnectResult);
+    QVERIFY(!sessionA.GetState().connected);
+    QVERIFY(sessionB.GetState().connected);
+    sessionB.Disconnect();
 }
 
 void AacpSessionTests::ReceiveThreadCallbackDisconnectDoesNotDeadlock()

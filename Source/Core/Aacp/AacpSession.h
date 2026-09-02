@@ -112,12 +112,6 @@ private:
 
     static thread_local Session *_receiveThreadSession;
 
-    // Set while Connect runs its state callback, so that a Disconnect the callback issues on this
-    // thread can be told apart from one another thread issues concurrently. Only the former makes
-    // Connect report failure.
-    static thread_local Session *_connectCallbackSession;
-    static thread_local bool _connectCallbackDisconnected;
-
     void InvokeCallback(const SessionState &state, uint64_t generation);
     NotificationPlan
     PlanNotification(const Aap::ParsedNotification &notification, uint64_t generation);
