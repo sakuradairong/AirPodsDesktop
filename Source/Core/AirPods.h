@@ -29,7 +29,10 @@
 
 #include <QObject>
 
+#include "Aap/ListeningMode.h"
+#include "Aap/AapCapabilities.h"
 #include "Bluetooth.h"
+#include "Aacp/AacpSession.h"
 #include "AppleCP.h"
 #include "../Helper.h"
 
@@ -73,9 +76,17 @@ struct State {
     PodsState pods;
     CaseState caseBox;
     QString displayName;
+    std::optional<Aap::ListeningMode> listeningMode;
+    std::optional<bool> conversationalAwareness;
+    bool aacpConnected{false};
+    Aap::AacpCapabilities aacpCapabilities;
+    uint64_t aacpDeviceGeneration{0};
 
     bool operator==(const State &rhs) const = default;
 };
+
+void MergeAacpSessionState(
+    State &state, const Aacp::SessionState &sessionState, uint64_t deviceGeneration);
 
 //
 // Classes
@@ -171,6 +182,10 @@ public:
     void OnRssiMinChanged(int16_t rssiMin);
     void OnAutomaticEarDetectionChanged(bool enable);
     void OnBoundDeviceAddressChanged(uint64_t address);
+    void OnAacpEnabledChanged(bool enabled);
+
+    bool SetListeningMode(Aap::ListeningMode mode);
+    bool SetConversationalAwareness(bool enabled);
 
 private:
     std::mutex _mutex;
@@ -180,8 +195,11 @@ private:
     Model _boundModel{Model::Unknown};
     bool _deviceConnected{false};
     bool _automaticEarDetection{false};
+    bool _aacpEnabled{false};
     uint64_t _requestedDeviceAddress{0};
+    uint64_t _activeAacpGeneration{0};
     std::jthread _deviceLookupThread;
+    Aacp::Session _aacpSession;
 
     // Declared last so that it is destroyed first: its destructor stops the watcher and waits
     // for in-flight callbacks, which reach `_stateMgr` and `_mutex` above.
@@ -195,6 +213,9 @@ private:
     bool OnAdvertisementReceived(const Bluetooth::AdvertisementWatcher::ReceivedData &data);
     void OnAdvWatcherStateChanged(
         Bluetooth::AdvertisementWatcher::State state, const std::optional<std::string> &optError);
+    void OnAacpStateChanged(const Aacp::SessionState &sessionState, uint64_t generation);
+    void StartAacpSession();
+    void StopAacpSession();
 
 Q_SIGNALS:
     void StateUpdated(const Core::AirPods::State &newState);

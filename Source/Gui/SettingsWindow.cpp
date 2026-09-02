@@ -141,6 +141,12 @@ SettingsWindow::SettingsWindow(std::function<int()> getCurrentLocaleIndex, QWidg
         }
     });
 
+    connect(_ui.cbAacpEnabled, &QCheckBox::toggled, this, [this](bool checked) {
+        if (_trigger) {
+            On_cbAacpEnabled_toggled(checked);
+        }
+    });
+
     connect(_ui.hsMaxReceivingRange, &QSlider::valueChanged, this, [this](int value) {
         if (_trigger) {
             On_hsMaxReceivingRange_valueChanged(value);
@@ -292,6 +298,7 @@ void SettingsWindow::Update(const Fields &fields, bool trigger)
     _ui.cbLowAudioLatency->setChecked(fields.low_audio_latency);
 
     _ui.cbAutoEarDetection->setChecked(fields.automatic_ear_detection);
+    _ui.cbAacpEnabled->setChecked(fields.aacp_enabled);
 
     _ui.hsMaxReceivingRange->setValue(-fields.rssi_min);
 
@@ -399,6 +406,11 @@ void SettingsWindow::On_cbLowAudioLatency_toggled(bool checked)
 void SettingsWindow::On_cbAutoEarDetection_toggled(bool checked)
 {
     ModifiableAccess()->automatic_ear_detection = checked;
+}
+
+void SettingsWindow::On_cbAacpEnabled_toggled(bool checked)
+{
+    ModifiableAccess()->aacp_enabled = checked;
 }
 
 void SettingsWindow::On_hsMaxReceivingRange_valueChanged(int value)

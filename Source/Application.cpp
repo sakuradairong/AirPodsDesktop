@@ -177,6 +177,7 @@ bool ApdApplication::Prepare(int argc, char *argv[])
     _airPodsManager = std::make_unique<Core::AirPods::Manager>(this);
 
     qRegisterMetaType<Core::AirPods::State>("Core::AirPods::State");
+    qRegisterMetaType<Core::Aap::ListeningMode>("Core::Aap::ListeningMode");
 
     ConnectGuiComponents();
     ConnectAirPodsManager();
@@ -266,6 +267,19 @@ void ApdApplication::ConnectGuiComponents()
     connect(
         _mainWindow.get(), &Gui::MainWindow::SilentUpdateAvailable, _trayIcon.get(),
         &Gui::TrayIcon::VersionUpdateAvailable);
+
+    connect(
+        _trayIcon.get(), &Gui::TrayIcon::ListeningModeRequested, _airPodsManager.get(),
+        &Core::AirPods::Manager::SetListeningMode);
+    connect(
+        _trayIcon.get(), &Gui::TrayIcon::ConversationalAwarenessToggled, _airPodsManager.get(),
+        &Core::AirPods::Manager::SetConversationalAwareness);
+    connect(
+        _mainWindow.get(), &Gui::MainWindow::ListeningModeRequested, _airPodsManager.get(),
+        &Core::AirPods::Manager::SetListeningMode);
+    connect(
+        _mainWindow.get(), &Gui::MainWindow::ConversationalAwarenessToggled, _airPodsManager.get(),
+        &Core::AirPods::Manager::SetConversationalAwareness);
 }
 
 int ApdApplication::Run()
@@ -388,4 +402,9 @@ void ApdApplication::OnTrayIconBatteryChanged(Core::Settings::TrayIconBatteryBeh
 void ApdApplication::OnTaskbarBatteryChanged(Core::Settings::TaskbarStatusBehavior behavior)
 {
     emit _taskbarStatus->OnSettingsChangedSafely(behavior);
+}
+
+void ApdApplication::OnAacpEnabledChanged(bool enable)
+{
+    _airPodsManager->OnAacpEnabledChanged(enable);
 }

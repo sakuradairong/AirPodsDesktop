@@ -23,6 +23,9 @@
 
 #include <QDialog>
 
+#include <QCheckBox>
+#include <QComboBox>
+
 #include "ui_MainWindow.h"
 
 #include <QVideoWidget>
@@ -59,6 +62,8 @@ public:
     void AskUserUpdate(const Core::Update::ReleaseInfo &releaseInfo);
 
 Q_SIGNALS:
+    void ListeningModeRequested(Core::Aap::ListeningMode mode);
+    void ConversationalAwarenessToggled(bool enabled);
     void UpdateStateSafely(const Core::AirPods::State &state);
     void AvailableSafely();
     void UnavailableSafely();
@@ -87,6 +92,9 @@ private:
     Widget::Battery *_leftBattery = new Widget::Battery{this};
     Widget::Battery *_rightBattery = new Widget::Battery{this};
     Widget::Battery *_caseBattery = new Widget::Battery{this};
+    QWidget *_aacpControls = new QWidget{this};
+    QComboBox *_listeningModeCombo = new QComboBox{_aacpControls};
+    QCheckBox *_caCheckbox = new QCheckBox{_aacpControls};
 
     Core::Update::AsyncChecker _updateChecker{[this](auto &&...args) {
         VersionUpdateAvailableSafely(std::forward<decltype(args)>(args)...);
@@ -109,6 +117,7 @@ private:
     void VersionUpdateAvailable(const Core::Update::ReleaseInfo &releaseInfo, bool silent);
     void Repaint();
     void FitDeviceLabelFont();
+    void UpdateAacpControls(const Core::AirPods::State &state);
 
     void OnAppStateChanged(Qt::ApplicationState state);
     void OnPosMoveFinished();

@@ -36,6 +36,7 @@ public:
     void OnDeviceAddressChanged(uint64_t) override {}
     void OnTrayIconBatteryChanged(Core::Settings::TrayIconBatteryBehavior) override {}
     void OnTaskbarBatteryChanged(Core::Settings::TaskbarStatusBehavior) override {}
+    void OnAacpEnabledChanged(bool) override {}
 
     bool autoRun{false};
     int autoRunChanges{0};

@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <utility>
 
+#include "AirPodsAacpMerge.h"
 #include "GlobalMedia.h"
 #include "../Error.h"
 #include "../Helper.h"
@@ -28,10 +29,78 @@
 
 namespace Core::AirPods {
 
+namespace {
+
+void ApplyAacpBattery(
+    Details::BasicState &target, const std::optional<Aacp::BatteryLevel> &source)
+{
+    if (!source.has_value()) {
+        return;
+    }
+
+    target.battery = Battery{source->level};
+    target.isCharging = source->charging;
+}
+
+void ApplyAacpEarDetection(State &state, const std::optional<Aap::EarDetection> &source)
+{
+    if (!source.has_value()) {
+        return;
+    }
+
+    const bool primaryInEar = source->primary == Aap::EarDetectionStatus::InEar;
+    const bool secondaryInEar = source->secondary == Aap::EarDetectionStatus::InEar;
+
+    // The packet names the primary and the secondary bud, not the left and the right one, and it
+    // does not say which pod is currently primary. Only a matching pair can therefore be
+    // attributed to both physical pods. A split reading keeps the BLE attribution, which knows the
+    // broadcasting pod from the advertisement.
+    if (primaryInEar == secondaryInEar) {
+        state.pods.left.isInEar = primaryInEar;
+        state.pods.right.isInEar = primaryInEar;
+    }
+}
+
+} // namespace
+
+void MergeAacpSessionState(State &state, const Aacp::SessionState &sessionState, uint64_t deviceGeneration)
+{
+    state.aacpDeviceGeneration = deviceGeneration;
+    state.aacpCapabilities = Aap::GetDeviceCapabilities(state.model);
+    state.aacpConnected = sessionState.connected && sessionState.handshakeComplete;
+
+    if (!sessionState.connected) {
+        state.listeningMode.reset();
+        state.conversationalAwareness.reset();
+        // Battery and in-ear state keep whatever the BLE advertisement path last observed; unlike
+        // listening mode and conversational awareness, they have a working fallback source.
+        return;
+    }
+
+    if (sessionState.listeningMode.has_value()) {
+        state.listeningMode = sessionState.listeningMode;
+    }
+    if (sessionState.conversationalAwareness.has_value()) {
+        state.conversationalAwareness = sessionState.conversationalAwareness;
+    }
+
+    ApplyAacpBattery(state.pods.left, sessionState.leftBattery);
+    ApplyAacpBattery(state.pods.right, sessionState.rightBattery);
+    ApplyAacpBattery(state.caseBox, sessionState.caseBattery);
+    ApplyAacpEarDetection(state, sessionState.earDetection);
+}
+
 Manager::Manager(QObject *parent) : QObject{parent}
 {
     _stateMgr.SetOnDiscardState([this] {
         QMetaObject::invokeMethod(this, [this] { emit Disconnected(); }, Qt::QueuedConnection);
+    });
+
+    _aacpSession.SetOnStateChanged([this](const Aacp::SessionState &sessionState, uint64_t generation) {
+        QMetaObject::invokeMethod(
+            this,
+            [this, sessionState, generation] { OnAacpStateChanged(sessionState, generation); },
+            Qt::QueuedConnection);
     });
 
     _adWatcher.CbReceived() += [this](auto &&...args) {
@@ -163,7 +232,11 @@ void Manager::OnBoundDeviceConnectionStateChanged(Bluetooth::DeviceState state)
     _deviceConnected = newDeviceConnected;
 
     if (doDisconnect) {
+        StopAacpSession();
         _stateMgr.Disconnect();
+    }
+    else if (newDeviceConnected) {
+        StartAacpSession();
     }
 
     LOG(Info, "The device we bound is updated. current: {}, new: {}", _deviceConnected,
@@ -177,6 +250,9 @@ void Manager::OnStateChanged(Details::StateManager::UpdateEvent updateEvent)
 
     newState.displayName =
         _deviceName.isEmpty() ? Helper::ToString(newState.model) : _deviceName.remove(" - Find My");
+
+    const auto aacpState = _aacpSession.GetState();
+    MergeAacpSessionState(newState, aacpState, _activeAacpGeneration);
 
     emit StateUpdated(newState);
 
@@ -267,6 +343,78 @@ void Manager::OnAdvWatcherStateChanged(
     default:
         FatalError("Unhandled adv watcher state: '{}'", Helper::ToUnderlying(state));
     }
+}
+
+void Manager::OnAacpEnabledChanged(bool enabled)
+{
+    std::lock_guard<std::mutex> lock{_mutex};
+    _aacpEnabled = enabled;
+    if (!_aacpEnabled) {
+        StopAacpSession();
+    }
+    else if (_deviceConnected) {
+        StartAacpSession();
+    }
+}
+
+bool Manager::SetListeningMode(Aap::ListeningMode mode)
+{
+    return _aacpSession.SetListeningMode(mode);
+}
+
+bool Manager::SetConversationalAwareness(bool enabled)
+{
+    return _aacpSession.SetConversationalAwareness(enabled);
+}
+
+void Manager::OnAacpStateChanged(const Aacp::SessionState &sessionState, uint64_t generation)
+{
+    std::optional<State> currentState;
+    uint64_t activeGeneration = 0;
+    {
+        std::lock_guard<std::mutex> lock{_mutex};
+        activeGeneration = _activeAacpGeneration;
+        currentState = _stateMgr.GetCurrentState();
+    }
+
+    const auto decision =
+        DecideAacpStateMerge(currentState, activeGeneration, generation, sessionState);
+    if (decision.ignored || !decision.mergedState.has_value()) {
+        if (decision.ignored && generation != activeGeneration) {
+            LOG(Info, "Ignore stale AACP callback for generation {}", generation);
+        }
+        return;
+    }
+
+    Details::StateManager::UpdateEvent updateEvent;
+    updateEvent.oldState = currentState;
+    updateEvent.newState = *decision.mergedState;
+    OnStateChanged(std::move(updateEvent));
+}
+
+void Manager::StartAacpSession()
+{
+    if (!_aacpEnabled || !_boundDevice.has_value()) {
+        return;
+    }
+
+    StopAacpSession();
+
+    if (!_aacpSession.IsAvailable()) {
+        LOG(Info, "AACP transport unavailable; continuing with BLE-only mode.");
+        return;
+    }
+
+    if (_aacpSession.Connect(_boundDevice->GetAddress())) {
+        _activeAacpGeneration = _aacpSession.GetState().deviceGeneration;
+        LOG(Info, "AACP session started.");
+    }
+}
+
+void Manager::StopAacpSession()
+{
+    _aacpSession.Disconnect();
+    _activeAacpGeneration = 0;
 }
 
 std::vector<Bluetooth::Device> GetDevices()
