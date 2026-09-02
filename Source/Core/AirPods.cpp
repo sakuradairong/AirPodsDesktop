@@ -29,6 +29,40 @@
 
 namespace Core::AirPods {
 
+namespace {
+
+void ApplyAacpBattery(
+    Details::BasicState &target, const std::optional<Aacp::BatteryLevel> &source)
+{
+    if (!source.has_value()) {
+        return;
+    }
+
+    target.battery = Battery{source->level};
+    target.isCharging = source->charging;
+}
+
+void ApplyAacpEarDetection(State &state, const std::optional<Aap::EarDetection> &source)
+{
+    if (!source.has_value()) {
+        return;
+    }
+
+    const bool primaryInEar = source->primary == Aap::EarDetectionStatus::InEar;
+    const bool secondaryInEar = source->secondary == Aap::EarDetectionStatus::InEar;
+
+    // The packet names the primary and the secondary bud, not the left and the right one, and it
+    // does not say which pod is currently primary. Only a matching pair can therefore be
+    // attributed to both physical pods. A split reading keeps the BLE attribution, which knows the
+    // broadcasting pod from the advertisement.
+    if (primaryInEar == secondaryInEar) {
+        state.pods.left.isInEar = primaryInEar;
+        state.pods.right.isInEar = primaryInEar;
+    }
+}
+
+} // namespace
+
 void MergeAacpSessionState(State &state, const Aacp::SessionState &sessionState, uint64_t deviceGeneration)
 {
     state.aacpDeviceGeneration = deviceGeneration;
@@ -38,6 +72,8 @@ void MergeAacpSessionState(State &state, const Aacp::SessionState &sessionState,
     if (!sessionState.connected) {
         state.listeningMode.reset();
         state.conversationalAwareness.reset();
+        // Battery and in-ear state keep whatever the BLE advertisement path last observed; unlike
+        // listening mode and conversational awareness, they have a working fallback source.
         return;
     }
 
@@ -47,6 +83,11 @@ void MergeAacpSessionState(State &state, const Aacp::SessionState &sessionState,
     if (sessionState.conversationalAwareness.has_value()) {
         state.conversationalAwareness = sessionState.conversationalAwareness;
     }
+
+    ApplyAacpBattery(state.pods.left, sessionState.leftBattery);
+    ApplyAacpBattery(state.pods.right, sessionState.rightBattery);
+    ApplyAacpBattery(state.caseBox, sessionState.caseBattery);
+    ApplyAacpEarDetection(state, sessionState.earDetection);
 }
 
 Manager::Manager(QObject *parent) : QObject{parent}

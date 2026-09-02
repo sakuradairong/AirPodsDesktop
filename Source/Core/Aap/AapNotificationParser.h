@@ -48,9 +48,26 @@ struct BatteryComponent {
     Status status{Status::Disconnected};
 };
 
+enum class EarDetectionStatus : uint8_t {
+    InEar = 0x00,
+    OutOfEar = 0x01,
+    InCase = 0x02,
+};
+
+// The wire format reports the primary and the secondary bud. It does not say which physical
+// earphone is currently primary, so a caller cannot attribute a split state to left or right
+// from this packet alone.
+struct EarDetection {
+    EarDetectionStatus primary{EarDetectionStatus::OutOfEar};
+    EarDetectionStatus secondary{EarDetectionStatus::OutOfEar};
+
+    bool operator==(const EarDetection &rhs) const = default;
+};
+
 struct ParsedNotification {
     NotificationKind kind{NotificationKind::Unknown};
     std::vector<BatteryComponent> batteries;
+    std::optional<EarDetection> earDetection;
     std::optional<ListeningMode> listeningMode;
     std::optional<bool> conversationalAwareness;
     std::string deviceName;

@@ -31,13 +31,27 @@ enum class SessionFailureReason {
     TransportError,
 };
 
+// Battery level reported over AACP, already expressed as a percentage.
+struct BatteryLevel {
+    uint8_t level{0};
+    bool charging{false};
+
+    bool operator==(const BatteryLevel &rhs) const = default;
+};
+
 struct SessionState {
     bool connected{false};
     bool handshakeComplete{false};
     SessionFailureReason failureReason{SessionFailureReason::None};
     std::optional<Aap::ListeningMode> listeningMode;
     std::optional<bool> conversationalAwareness;
+    std::optional<BatteryLevel> leftBattery;
+    std::optional<BatteryLevel> rightBattery;
+    std::optional<BatteryLevel> caseBattery;
+    std::optional<Aap::EarDetection> earDetection;
     uint64_t deviceGeneration{0};
+
+    bool operator==(const SessionState &rhs) const = default;
 };
 
 class Session

@@ -22,6 +22,40 @@ struct ReceiveStartGate {
     bool open{false};
 };
 
+bool ApplyBatteryComponents(
+    SessionState &state, const std::vector<Aap::BatteryComponent> &batteries)
+{
+    bool applied = false;
+
+    for (const auto &battery : batteries) {
+        const BatteryLevel level{
+            battery.level, battery.status == Aap::BatteryComponent::Status::Charging};
+
+        switch (battery.component) {
+        case Aap::BatteryComponent::Component::Left:
+            state.leftBattery = level;
+            applied = true;
+            break;
+        case Aap::BatteryComponent::Component::Right:
+            state.rightBattery = level;
+            applied = true;
+            break;
+        case Aap::BatteryComponent::Component::Case:
+            state.caseBattery = level;
+            applied = true;
+            break;
+        case Aap::BatteryComponent::Component::Headset:
+            // Single-headset models such as AirPods Max report one combined level.
+            state.leftBattery = level;
+            state.rightBattery = level;
+            applied = true;
+            break;
+        }
+    }
+
+    return applied;
+}
+
 } // namespace
 
 thread_local Session *Session::_receiveThreadSession = nullptr;
@@ -392,7 +426,24 @@ Session::PlanNotification(const Aap::ParsedNotification &notification, uint64_t 
         }
         break;
     case Aap::NotificationKind::BatteryStatus:
+        if (ApplyBatteryComponents(*plan.notifyState, notification.batteries)) {
+            plan.shouldNotify = true;
+        }
+        else {
+            plan.notifyState.reset();
+            plan.shouldNotify = false;
+        }
+        break;
     case Aap::NotificationKind::EarDetection:
+        if (notification.earDetection.has_value()) {
+            plan.notifyState->earDetection = notification.earDetection;
+            plan.shouldNotify = true;
+        }
+        else {
+            plan.notifyState.reset();
+            plan.shouldNotify = false;
+        }
+        break;
     case Aap::NotificationKind::Metadata:
     case Aap::NotificationKind::Unknown:
         plan.notifyState.reset();

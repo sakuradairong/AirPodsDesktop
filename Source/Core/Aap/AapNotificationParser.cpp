@@ -27,6 +27,20 @@ std::string ExtractCString(std::span<const uint8_t> data, std::size_t &pos)
     return result;
 }
 
+std::optional<EarDetectionStatus> ToEarDetectionStatus(uint8_t value)
+{
+    switch (value) {
+    case 0x00:
+        return EarDetectionStatus::InEar;
+    case 0x01:
+        return EarDetectionStatus::OutOfEar;
+    case 0x02:
+        return EarDetectionStatus::InCase;
+    default:
+        return std::nullopt;
+    }
+}
+
 std::optional<ParsedNotification> ParseBattery(std::span<const uint8_t> data)
 {
     if (!Packets::StartsWith(data, Packets::Parse::kBatteryStatus) || data.size() < 7) {
@@ -49,6 +63,9 @@ std::optional<ParsedNotification> ParseBattery(std::span<const uint8_t> data)
             return std::nullopt;
         }
         component.level = data[offset + 2];
+        if (component.level > 100) {
+            return std::nullopt;
+        }
         component.status = static_cast<BatteryComponent::Status>(data[offset + 3]);
         if (component.status != BatteryComponent::Status::Disconnected) {
             notification.batteries.push_back(component);
@@ -95,8 +112,15 @@ std::optional<ParsedNotification> NotificationParser::Parse(std::span<const uint
     }
 
     if (Packets::StartsWith(data, Packets::Parse::kEarDetection) && data.size() == 8) {
+        const auto primary = ToEarDetectionStatus(data[6]);
+        const auto secondary = ToEarDetectionStatus(data[7]);
+        if (!primary.has_value() || !secondary.has_value()) {
+            return std::nullopt;
+        }
+
         ParsedNotification notification;
         notification.kind = NotificationKind::EarDetection;
+        notification.earDetection = EarDetection{*primary, *secondary};
         return notification;
     }
 
