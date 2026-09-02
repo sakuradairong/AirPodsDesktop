@@ -1,5 +1,178 @@
 # AACP Windows Validation Record
 
+## Round 10 — nested callback context, metadata audit, and headset coverage
+
+**Base commit:** `c67aa94` (Round 9)
+**Date:** 2026-09-02
+**Environment:** Windows build 26200.8875, Visual Studio 2022 Build Tools, MSVC
+14.44.35207 (`Hostx64/x86`), CMake/CTest 4.2.3-msvc3, Qt 5.15.2 (msvc2019),
+and vcpkg. Real AirPods remain paired but were not accessed. No WDK or AACP driver is installed.
+
+Round 10 begins with the required WDK probe, follows the driver-independent line when that probe
+fails, and closes two missing test cases. It also audits the deliberately discarded metadata path
+and tests whether any requested clang-format version can provide a clean baseline. It does not run
+the application, change user settings, install a driver, change boot configuration, or capture
+hardware packets.
+
+### WDK probe and selected line
+
+```powershell
+Test-Path "C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\km"
+# False
+
+$toolsets = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\" +
+            "MSBuild\Microsoft\VC\*\Platforms\Win32\PlatformToolsets"
+Get-ChildItem $toolsets
+# v141, v142, v143; no WindowsKernelModeDriver10.0
+```
+
+The result is unchanged from Round 9, so the KMDF build script was not rerun. InfVerif, Inf2Cat,
+SDV, Code Analysis for Drivers, test signing, installation, and hardware capture remain blocked.
+Round 10 therefore follows the driver-independent line.
+
+### Nested Connect callback regression
+
+Round 9 used one thread-local session pointer and one boolean around `Connect`'s callback. Saving
+and restoring those values supported nesting syntactically, but only the innermost session could be
+marked disconnected. A new negative-control test exposes the missing semantic case:
+
+1. session A's connected callback calls `sessionB.Connect()`;
+2. session B's connected callback calls `sessionA.Disconnect()`;
+3. B must report success, while A must report failure and remain disconnected.
+
+Before the implementation change, the new
+`NestedConnectCallbackDisconnectsOuterSession` case failed at `!outerConnectResult`. The inner B
+marker hid A, so A returned true after B's callback had torn it down.
+
+The fix replaces the pointer/boolean pair with a thread-local linked stack of RAII callback
+contexts. `Disconnect` walks the current thread's contexts and marks every one for the matching
+session. That preserves all three requirements:
+
+| Disconnect source | Required result |
+|-------------------|-----------------|
+| current session's direct callback | that `Connect` returns false |
+| nested callback disconnects an outer session | outer false; inner true |
+| another thread races after the lifecycle lock | completed `Connect` stays true |
+
+The context stack is thread-local, so an unrelated thread still cannot alter a completed return
+decision. RAII restores the outer context even if a callback exits through an exception.
+
+### Metadata notification audit
+
+This is an intentional deferral that was previously undocumented, not a missing path required for
+the current GUI:
+
+- `Metadata` has been grouped with discarded notifications since the initial AACP integration.
+- The GUI name comes from the paired Windows `BluetoothDevice::Name()` rather than an AACP field.
+  A known generic name containing `Bluetooth` falls back to the model name.
+- The AACP parser's device name, model number, and manufacturer have no parser test or real packet
+  validation in this repository, and no source-priority rule had been defined for them.
+
+Publishing metadata now could let an experimental, unverified source replace a valid Windows name.
+Round 10 therefore keeps it out of `SessionState` and documents the reopening conditions: capture a
+real metadata packet, add strict tests for all three strings, and use AACP only when the Windows
+name is unusable. No GUI or state behavior changed.
+
+### clang-format version probe
+
+Four portable binaries were downloaded under the ignored `Build/Tools` directory and run only with
+`--dry-run --Werror` or `--output-replacements-xml`. No source was formatted or rewritten.
+
+At `0d8095c`, all 92 tracked C/C++ files produced these results:
+
+| Version | Files with replacements | Replacements |
+|---------|-------------------------|--------------|
+| 12.0.1 | 25 | 271 |
+| 14.0.6 | 25 | 271 |
+| 15.0.7 | 25 | 270 |
+| 16.0.6 | 25 | 270 |
+
+None gives a zero-violation current baseline. A separate read-only check of the extracted
+`48fe4e4` snapshot — the July 2021 commit that last applied clang-format repository-wide — found
+that 12 and 14 agree on its normally formatted files, while 15 and 16 introduce extra differences.
+The generated Windows resource header and the manually aligned status macros remain exceptions.
+That evidence narrows the historical formatter to the pre-15 behavior but does not uniquely prove
+an exact executable version or make today's branch clean.
+
+The Visual Studio Insiders binary has also moved from the 19.1.5 recorded in Round 9 to 20.1.8.
+Because every requested candidate fails the stated zero-baseline prerequisite, Round 10 does not
+pin a speculative version, add a CI gate, or reformat any code.
+
+### Single-headset battery behavior
+
+`ApplyBatteryComponents` maps one `Component::Headset` record into both `leftBattery` and
+`rightBattery`, allowing the existing two-channel GUI state to represent AirPods Max and other
+single-body models. `HeadsetBatteryUpdatesBothChannels` now sends a parsed 100%-charging Headset
+packet and requires equal left/right values while `caseBattery` stays empty. This pins the intended
+compatibility behavior; it is not evidence from real AirPods Max hardware.
+
+### Build and executed validation
+
+```powershell
+$cmake = "C:\Program Files\Microsoft Visual Studio\18\Insiders\Common7\IDE\" +
+         "CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
+$root = "C:/Users/chena/airpodsdesktop"
+
+& $cmake -S . -B Build/Validation-Round10 -G "Visual Studio 17 2022" -A Win32 `
+  -DCMAKE_TOOLCHAIN_FILE="$root/Build/vcpkg/scripts/buildsystems/vcpkg.cmake" `
+  -DCMAKE_PREFIX_PATH="$root/Build/AirPodsDesktop-Deps/Qt/5.15.2/msvc2019" `
+  -DAPD_BUILD_TESTS=ON
+# exit code: 0 — configure 118.5 s, generate 2.1 s
+
+& $cmake --build Build/Validation-Round10 --config RelWithDebInfo --parallel 1
+# exit code: 0
+
+$env:PATH = "$root/Build/Validation-Round10/Binary;" +
+            "$root/Build/AirPodsDesktop-Deps/Qt/5.15.2/msvc2019/bin;" + $env:PATH
+ctest --test-dir Build/Validation-Round10 -C RelWithDebInfo `
+  --output-on-failure --timeout 180
+# exit code: 0 — 6/6 passed, 8.05 s
+```
+
+Parallel incremental attempts in the older `Validation-Round8` directory twice hit the managed
+runner's `libuv process spawn failed: operation not permitted` in Qt AutoMoc. Retrying with one
+MSBuild worker succeeded, as did the clean Round 10 build above. This was a process-spawn policy
+failure before C++ compilation, not a source diagnostic.
+
+QtTest case counts came from direct `xunitxml` runs, excluding `initTestCase` and
+`cleanupTestCase`:
+
+| Suite | Cases | Passed | Failed | Round 10 delta |
+|-------|-------|--------|--------|----------------|
+| `AirPodsDomainTests` | 17 | 17 | 0 | — |
+| `AapDomainTests` | 18 | 18 | 0 | — |
+| `AacpStateMergeTests` | 8 | 8 | 0 | — |
+| `AacpSessionTests` | 25 | 25 | 0 | +2 |
+| `AacpBridgeTests` | 7 | 7 | 0 | — |
+| `AacpBridgeIoTests` | 23 | 23 | 0 | — |
+| **Total** | **98** | **98** | **0** | **+2** |
+
+Additional stability checks actually executed:
+
+| Selection | Runs | Failures |
+|-----------|------|----------|
+| full `AacpSessionTests` | 50 | 0 (323.02 s) |
+| nested/direct/external-disconnect cases together | 300 | 0 |
+| `HeadsetBatteryUpdatesBothChannels` | 100 | 0 |
+
+The clean build emitted the already-recorded bridge macro-redefinition warning, a missing Qt
+`qtmain.pdb` link warning, and a `windeployqt` warning that `VCINSTALLDIR` was unset. It still
+linked and deployed the Win32 RelWithDebInfo application and all six test executables successfully.
+The application executable was not launched.
+
+### Not executed in Round 10
+
+| Item | Status |
+|------|--------|
+| WDK install or KMDF build | not run; matching WDK/toolset is absent |
+| InfVerif, Inf2Cat, SDV, driver code analysis | not run; KMDF build is blocked |
+| TESTSIGNING, BCD, certificate, install, restart | not run; reserved for the user |
+| Driver Verifier | not run; no built or installed driver |
+| real ear, battery, or metadata packets | not run; no installed driver |
+| GUI smoke test | deliberately not run; it would touch the installed release's settings |
+| clang-format rewrite or CI format gate | not run; no candidate has a clean baseline |
+| shipping export recheck | not run; Round 9's six-export result remains current evidence |
+
 ## Round 9 — MSVC validation of Round 8, and a concurrency regression it exposed
 
 **Base commit:** `165c2de` (Round 8)
@@ -735,6 +908,16 @@ pwsh -File Driver/kmdf/build-driver.ps1
 5. ~~`AacpSessionTests::DisconnectWhileConnectBlocked` is flaky, measured at 0.7 % before Round 8
    and 12.3 % at `165c2de`.~~ Fixed in Round 9: `Connect` decides its result inside the lifecycle
    lock, and a thread-local marker keeps a callback-issued `Disconnect` reporting failure. 0/300
-   with the unfixed build still failing 4/300 as a control.
+   with the unfixed build still failing 4/300 as a control. Round 10 extends the marker into a
+   thread-local context stack so a nested callback cannot hide an outer session; the new test fails
+   before that fix and the three return-semantics cases pass 300/300 afterward.
 6. ~~The shipping export table is unverified on MSVC.~~ Resolved in Round 9; the
    `APD_BUILD_TESTS=OFF` build exports exactly the six production C ABI functions.
+7. The LibrePods ear-status mapping still needs a real `040004000600` capture before automatic
+   pause/resume can leave the experimental setting.
+8. AACP metadata remains intentionally discarded. It needs a real packet, strict parser tests, and
+   a fallback-only name priority before it can influence the GUI.
+9. The single-Headset battery fan-out is covered in Round 10, but has no AirPods Max hardware
+   confirmation.
+10. A clang-format CI gate remains blocked: none of 12.0.1, 14.0.6, 15.0.7, or 16.0.6 has a
+    clean current baseline, and repository history does not prove one exact formatter binary.
