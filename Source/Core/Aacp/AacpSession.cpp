@@ -59,6 +59,8 @@ bool ApplyBatteryComponents(
 } // namespace
 
 thread_local Session *Session::_receiveThreadSession = nullptr;
+thread_local Session *Session::_connectCallbackSession = nullptr;
+thread_local bool Session::_connectCallbackDisconnected = false;
 
 Session::Session(std::unique_ptr<Transport> transport) : _transport{std::move(transport)} {}
 
@@ -102,6 +104,7 @@ bool Session::Connect(uint64_t bluetoothAddress)
     SessionState notifyState;
     uint64_t deviceGeneration = 0;
     bool success = false;
+    bool result = false;
     std::shared_ptr<ReceiveStartGate> receiveStartGate;
 
     {
@@ -188,9 +191,34 @@ bool Session::Connect(uint64_t bluetoothAddress)
                     ReceiveLoopForGeneration(stopToken, deviceGeneration);
                 }};
         }
+
+        // Decide the outcome while the lifecycle lock is still held. Reading the generation and
+        // the state after unlocking races the Disconnect waiting on the same mutex, which bumps
+        // the generation and clears the state, and reports failure for a connect that completed.
+        {
+            std::lock_guard lock{_mutex};
+            result = success && _deviceGeneration.load() == deviceGeneration && _state.connected;
+        }
     }
 
-    InvokeCallback(notifyState, deviceGeneration);
+    {
+        // A Disconnect the callback issues re-entrantly on this thread still has to make Connect
+        // report failure; one another thread issues concurrently must not, because it supersedes a
+        // connect that did complete.
+        Session *const previousSession = _connectCallbackSession;
+        const bool previousDisconnected = _connectCallbackDisconnected;
+        _connectCallbackSession = this;
+        _connectCallbackDisconnected = false;
+
+        InvokeCallback(notifyState, deviceGeneration);
+
+        if (_connectCallbackDisconnected) {
+            result = false;
+        }
+        _connectCallbackSession = previousSession;
+        _connectCallbackDisconnected = previousDisconnected;
+    }
+
     if (receiveStartGate) {
         {
             std::lock_guard gateLock{receiveStartGate->mutex};
@@ -198,11 +226,17 @@ bool Session::Connect(uint64_t bluetoothAddress)
         }
         receiveStartGate->cv.notify_all();
     }
-    return success && _deviceGeneration.load() == deviceGeneration && GetState().connected;
+    return result;
 }
 
 void Session::Disconnect()
 {
+    // Thread-local, so this is only ever set when the caller is the very thread currently running
+    // Connect's state callback.
+    if (_connectCallbackSession == this) {
+        _connectCallbackDisconnected = true;
+    }
+
     if (_receiveThreadSession == this) {
         DisconnectFromReceiveThread();
         return;
